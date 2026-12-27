@@ -1,16 +1,28 @@
 # Environment & secrets (never commit real credentials or private keys)
 .env
+**/.env
 .env.*
+**/.env.*
+services/*/.env
+services/*/.env.*
+apps/*/.env
+apps/*/.env.*
 !.env.example
+!**/.env.example
+.keys/
+**/.keys/
+keys/
 *.pem
 *.key
-keys/
 
 # Node / TypeScript / Next.js
 node_modules/
+**/node_modules/
 .next/
+**/.next/
 out/
 dist/
+**/dist/
 build/
 coverage/
 *.tsbuildinfo
@@ -19,11 +31,14 @@ npm-debug.log*
 
 # Python / FastAPI / pytest
 __pycache__/
+**/__pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
 .venv/
+**/.venv/
 venv/
+**/venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
