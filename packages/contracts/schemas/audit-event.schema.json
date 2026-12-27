@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://odin.local/schemas/audit-event.schema.json",
+  "title": "O.D.I.N. Tamper-Evident WORM Audit Event",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id",
+    "seq_no",
+    "tenant_id",
+    "branch_id",
+    "actor_sub",
+    "actor_tier",
+    "event_type",
+    "verdict",
+    "tool_name",
+    "risk_class",
+    "policy_decision_id",
+    "obo_token_jti",
+    "hitl_approval_id",
+    "payload",
+    "prev_hash",
+    "record_hash",
+    "created_at"
+  ],
+  "properties": {
+    "event_id": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "seq_no": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "tenant_id": {
+      "$ref": "common.schema.json#/$defs/tenant_id"
+    },
+    "branch_id": {
+      "$ref": "common.schema.json#/$defs/branch_id"
+    },
+    "actor_sub": {
+      "$ref": "common.schema.json#/$defs/non_empty_id"
+    },
+    "actor_tier": {
+      "type": "integer",
+      "enum": [0, 1, 2, 3]
+    },
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "POLICY_VERDICT",
+        "RETRIEVAL_QUERY",
+        "TOOL_EXECUTION",
+        "SHADOW_PREVIEW",
+        "CLASS1_ROLLBACK",
+        "HITL_SUBMITTED",
+        "HITL_DECISION",
+        "SECURITY_VIOLATION"
+      ]
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "ALLOW",
+        "DENY",
+        "PENDING_HITL",
+        "SHADOW",
+        "ROLLED_BACK",
+        "ERROR"
+      ]
+    },
+    "tool_name": {
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/tool_name" },
+        { "type": "null" }
+      ]
+    },
+    "risk_class": {
+      "type": ["integer", "null"],
+      "enum": [0, 1, 2, null]
+    },
+    "policy_decision_id": {
+      "type": ["string", "null"],
+      "format": "uuid"
+    },
+    "obo_token_jti": {
+      "type": ["string", "null"],
+      "format": "uuid"
+    },
+    "hitl_approval_id": {
+      "type": ["string", "null"],
+      "format": "uuid"
+    },
+    "payload": {
+      "type": "object"
+    },
+    "prev_hash": {
+      "$ref": "common.schema.json#/$defs/sha256_hex"
+    },
+    "record_hash": {
+      "$ref": "common.schema.json#/$defs/sha256_hex"
+    },
+    "created_at": {
+      "$ref": "common.schema.json#/$defs/iso_datetime"
+    }
+  }
+}

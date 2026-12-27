@@ -1,0 +1,112 @@
+import type { KnownToolName, ToolManifest } from "./types.js";
+
+export const TOOL_MANIFESTS: Readonly<Record<KnownToolName, ToolManifest>> = Object.freeze({
+  "erp.inventory.lookup": Object.freeze({
+    tool_name: "erp.inventory.lookup",
+    version: "1.0.0",
+    risk_class: 0,
+    min_tier: 1,
+    classification: "operational",
+    branch_scope: "single_branch",
+    requires_idempotency_key: false,
+    supports_rollback: false,
+    supports_shadow_mode: false,
+    requires_hitl: false,
+    hitl_approver_min_tier: null,
+    description: "Read-only branch SKU quantities, unit price, and shelf status.",
+  }),
+  "erp.sales.summary": Object.freeze({
+    tool_name: "erp.sales.summary",
+    version: "1.0.0",
+    risk_class: 0,
+    min_tier: 2,
+    classification: "branch_confidential",
+    branch_scope: "single_branch",
+    requires_idempotency_key: false,
+    supports_rollback: false,
+    supports_shadow_mode: false,
+    requires_hitl: false,
+    hitl_approver_min_tier: null,
+    description: "Read-only branch daily revenue and gross margin KPI summary.",
+  }),
+  "erp.docs.search": Object.freeze({
+    tool_name: "erp.docs.search",
+    version: "1.0.0",
+    risk_class: 0,
+    min_tier: 1,
+    classification: "operational",
+    branch_scope: "single_branch",
+    requires_idempotency_key: false,
+    supports_rollback: false,
+    supports_shadow_mode: false,
+    requires_hitl: false,
+    hitl_approver_min_tier: null,
+    description: "Pre-filtered SOP, policy, and memo retrieval scoped by (tenant_id, tier, branch_id).",
+  }),
+  "erp.inventory.adjust_stock": Object.freeze({
+    tool_name: "erp.inventory.adjust_stock",
+    version: "1.0.0",
+    risk_class: 1,
+    min_tier: 2,
+    classification: "branch_confidential",
+    branch_scope: "single_branch",
+    requires_idempotency_key: true,
+    supports_rollback: true,
+    supports_shadow_mode: true,
+    requires_hitl: false,
+    hitl_approver_min_tier: null,
+    description: "Bounded branch-scoped SKU stock adjustment with idempotency key, pre-image, and Shadow Mode diff.",
+  }),
+  "erp.inventory.rollback_adjustment": Object.freeze({
+    tool_name: "erp.inventory.rollback_adjustment",
+    version: "1.0.0",
+    risk_class: 1,
+    min_tier: 2,
+    classification: "branch_confidential",
+    branch_scope: "single_branch",
+    requires_idempotency_key: true,
+    supports_rollback: false,
+    supports_shadow_mode: true,
+    requires_hitl: false,
+    hitl_approver_min_tier: null,
+    description: "Deterministic pre-image compensating rollback for a prior Class 1 stock adjustment.",
+  }),
+  "erp.pricing.override": Object.freeze({
+    tool_name: "erp.pricing.override",
+    version: "1.0.0",
+    risk_class: 2,
+    min_tier: 2,
+    classification: "hq_restricted",
+    branch_scope: "single_branch",
+    requires_idempotency_key: true,
+    supports_rollback: false,
+    supports_shadow_mode: true,
+    requires_hitl: true,
+    hitl_approver_min_tier: 3,
+    description: "High-impact SKU retail price override paused in PENDING_HITL until Tier 3 HQ Admin approval.",
+  }),
+  "erp.inventory.transfer_interbranch": Object.freeze({
+    tool_name: "erp.inventory.transfer_interbranch",
+    version: "1.0.0",
+    risk_class: 2,
+    min_tier: 2,
+    classification: "branch_confidential",
+    branch_scope: "cross_branch",
+    requires_idempotency_key: true,
+    supports_rollback: false,
+    supports_shadow_mode: true,
+    requires_hitl: true,
+    hitl_approver_min_tier: 3,
+    description: "Cross-branch inventory transfer paused in PENDING_HITL until Tier 3 HQ Admin approval.",
+  }),
+});
+
+/**
+ * Fail-closed manifest lookup: unrecognized tool names return null.
+ */
+export function getToolManifest(toolName: string): ToolManifest | null {
+  if (!Object.prototype.hasOwnProperty.call(TOOL_MANIFESTS, toolName)) {
+    return null;
+  }
+  return TOOL_MANIFESTS[toolName as KnownToolName];
+}

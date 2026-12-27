@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://odin.local/schemas/policy-decision.schema.json",
+  "title": "O.D.I.N. Deterministic Policy Decision",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decision_id",
+    "timestamp",
+    "verdict",
+    "reason_code",
+    "reason",
+    "principal",
+    "requested_action",
+    "effective_scope",
+    "obo_token_jti",
+    "hitl_required"
+  ],
+  "properties": {
+    "decision_id": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "timestamp": {
+      "$ref": "common.schema.json#/$defs/iso_datetime"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["ALLOW", "DENY"]
+    },
+    "reason_code": {
+      "type": "string",
+      "enum": [
+        "ALLOWED",
+        "ALLOWED_PENDING_HITL",
+        "DENY_MISSING_CONTEXT",
+        "DENY_INVALID_CONTEXT",
+        "DENY_CROSS_TENANT",
+        "DENY_CROSS_BRANCH",
+        "DENY_TIER_INSUFFICIENT",
+        "DENY_TOOL_NOT_ALLOWED",
+        "DENY_UNKNOWN_TOOL",
+        "DENY_RISK_CLASS_EXCEEDED",
+        "DENY_SHADOW_OVERRIDE_FORBIDDEN",
+        "DENY_INVALID_TOKEN",
+        "DENY_INTERNAL_ERROR"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "principal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sub", "tenant_id", "tier", "branch_id"],
+      "properties": {
+        "sub": {
+          "$ref": "common.schema.json#/$defs/non_empty_id"
+        },
+        "tenant_id": {
+          "type": ["string", "null"]
+        },
+        "tier": {
+          "type": ["integer", "null"],
+          "enum": [1, 2, 3, null]
+        },
+        "branch_id": {
+          "type": ["string", "null"]
+        },
+        "authorized_branches": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/branch_id"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "requested_action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tool_name",
+        "risk_class",
+        "target_tenant_id",
+        "target_branch_id",
+        "shadow_mode"
+      ],
+      "properties": {
+        "tool_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "risk_class": {
+          "type": ["integer", "null"],
+          "enum": [0, 1, 2, null]
+        },
+        "target_tenant_id": {
+          "type": ["string", "null"]
+        },
+        "target_branch_id": {
+          "type": ["string", "null"]
+        },
+        "shadow_mode": {
+          "type": "boolean"
+        }
+      }
+    },
+    "effective_scope": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "tenant_id",
+        "max_tier",
+        "branch_ids",
+        "max_risk_class",
+        "shadow_mode"
+      ],
+      "properties": {
+        "tenant_id": {
+          "$ref": "common.schema.json#/$defs/tenant_id"
+        },
+        "max_tier": {
+          "$ref": "common.schema.json#/$defs/tier"
+        },
+        "branch_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/branch_id"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "max_risk_class": {
+          "$ref": "common.schema.json#/$defs/risk_class"
+        },
+        "shadow_mode": {
+          "type": "boolean"
+        }
+      }
+    },
+    "obo_token_jti": {
+      "type": ["string", "null"],
+      "format": "uuid"
+    },
+    "hitl_required": {
+      "type": "boolean"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "verdict": { "const": "DENY" }
+        },
+        "required": ["verdict"]
+      },
+      "then": {
+        "properties": {
+          "effective_scope": { "type": "null" },
+          "obo_token_jti": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "verdict": { "const": "ALLOW" }
+        },
+        "required": ["verdict"]
+      },
+      "then": {
+        "properties": {
+          "effective_scope": { "type": "object" },
+          "obo_token_jti": { "$ref": "common.schema.json#/$defs/uuid" }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://odin.local/schemas/common.schema.json",
+  "title": "O.D.I.N. Shared Contract Primitives",
+  "$defs": {
+    "non_empty_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-zA-Z0-9._:-]+$"
+    },
+    "tenant_id": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$"
+    },
+    "branch_id": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$"
+    },
+    "tier": {
+      "type": "integer",
+      "enum": [1, 2, 3]
+    },
+    "risk_class": {
+      "type": "integer",
+      "enum": [0, 1, 2]
+    },
+    "data_classification": {
+      "type": "string",
+      "enum": ["operational", "branch_confidential", "hq_restricted"]
+    },
+    "tool_name": {
+      "type": "string",
+      "pattern": "^erp\\.[a-z0-9_]+\\.[a-z0-9_]+$"
+    },
+    "uuid": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "iso_datetime": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

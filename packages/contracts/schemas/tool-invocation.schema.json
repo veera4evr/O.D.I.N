@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://odin.local/schemas/tool-invocation.schema.json",
+  "title": "O.D.I.N. Sandboxed MCP Tool Invocation Envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "invocation_id",
+    "tool_name",
+    "risk_class",
+    "tenant_id",
+    "branch_id",
+    "actor_sub",
+    "actor_tier",
+    "obo_token_jti",
+    "shadow_mode",
+    "idempotency_key",
+    "arguments",
+    "hitl_approval_id",
+    "requested_at"
+  ],
+  "properties": {
+    "invocation_id": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "tool_name": {
+      "$ref": "common.schema.json#/$defs/tool_name"
+    },
+    "risk_class": {
+      "$ref": "common.schema.json#/$defs/risk_class"
+    },
+    "tenant_id": {
+      "$ref": "common.schema.json#/$defs/tenant_id"
+    },
+    "branch_id": {
+      "$ref": "common.schema.json#/$defs/branch_id"
+    },
+    "actor_sub": {
+      "$ref": "common.schema.json#/$defs/non_empty_id"
+    },
+    "actor_tier": {
+      "$ref": "common.schema.json#/$defs/tier"
+    },
+    "obo_token_jti": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "shadow_mode": {
+      "type": "boolean"
+    },
+    "idempotency_key": {
+      "type": ["string", "null"],
+      "minLength": 8,
+      "maxLength": 128
+    },
+    "arguments": {
+      "type": "object"
+    },
+    "hitl_approval_id": {
+      "type": ["string", "null"],
+      "format": "uuid"
+    },
+    "requested_at": {
+      "$ref": "common.schema.json#/$defs/iso_datetime"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "risk_class": { "enum": [1, 2] }
+        },
+        "required": ["risk_class"]
+      },
+      "then": {
+        "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "actor_tier": { "const": 1 }
+        },
+        "required": ["actor_tier"]
+      },
+      "then": {
+        "properties": {
+          "risk_class": { "const": 0 }
+        }
+      }
+    }
+  ]
+}

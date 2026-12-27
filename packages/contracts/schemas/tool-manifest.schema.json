@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://odin.local/schemas/tool-manifest.schema.json",
+  "title": "O.D.I.N. Immutable Tool Risk Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "tool_name",
+    "version",
+    "risk_class",
+    "min_tier",
+    "classification",
+    "branch_scope",
+    "requires_idempotency_key",
+    "supports_rollback",
+    "supports_shadow_mode",
+    "requires_hitl",
+    "hitl_approver_min_tier",
+    "description"
+  ],
+  "properties": {
+    "tool_name": {
+      "$ref": "common.schema.json#/$defs/tool_name"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "risk_class": {
+      "$ref": "common.schema.json#/$defs/risk_class"
+    },
+    "min_tier": {
+      "$ref": "common.schema.json#/$defs/tier"
+    },
+    "classification": {
+      "$ref": "common.schema.json#/$defs/data_classification"
+    },
+    "branch_scope": {
+      "type": "string",
+      "enum": ["single_branch", "cross_branch"]
+    },
+    "requires_idempotency_key": {
+      "type": "boolean"
+    },
+    "supports_rollback": {
+      "type": "boolean"
+    },
+    "supports_shadow_mode": {
+      "type": "boolean"
+    },
+    "requires_hitl": {
+      "type": "boolean"
+    },
+    "hitl_approver_min_tier": {
+      "type": ["integer", "null"],
+      "enum": [3, null]
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "risk_class": { "const": 0 } },
+        "required": ["risk_class"]
+      },
+      "then": {
+        "properties": {
+          "requires_idempotency_key": { "const": false },
+          "supports_rollback": { "const": false },
+          "requires_hitl": { "const": false },
+          "hitl_approver_min_tier": { "const": null }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "risk_class": { "const": 1 } },
+        "required": ["risk_class"]
+      },
+      "then": {
+        "properties": {
+          "requires_idempotency_key": { "const": true },
+          "requires_hitl": { "const": false },
+          "hitl_approver_min_tier": { "const": null }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "risk_class": { "const": 2 } },
+        "required": ["risk_class"]
+      },
+      "then": {
+        "properties": {
+          "requires_idempotency_key": { "const": true },
+          "requires_hitl": { "const": true },
+          "hitl_approver_min_tier": { "const": 3 }
+        }
+      }
+    }
+  ]
+}

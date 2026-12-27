@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://odin.local/schemas/hitl-request.schema.json",
+  "title": "O.D.I.N. Class 2 HITL Approval Request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "approval_id",
+    "tenant_id",
+    "branch_id",
+    "target_branch_id",
+    "tool_name",
+    "risk_class",
+    "status",
+    "requested_by_sub",
+    "requested_by_tier",
+    "required_approver_tier",
+    "idempotency_key",
+    "request_payload_hash",
+    "request_payload",
+    "shadow_diff",
+    "decided_by_sub",
+    "decided_by_tier",
+    "decision_reason",
+    "created_at",
+    "expires_at",
+    "decided_at"
+  ],
+  "properties": {
+    "approval_id": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "tenant_id": {
+      "$ref": "common.schema.json#/$defs/tenant_id"
+    },
+    "branch_id": {
+      "$ref": "common.schema.json#/$defs/branch_id"
+    },
+    "target_branch_id": {
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/branch_id" },
+        { "type": "null" }
+      ]
+    },
+    "tool_name": {
+      "$ref": "common.schema.json#/$defs/tool_name"
+    },
+    "risk_class": {
+      "type": "integer",
+      "const": 2
+    },
+    "status": {
+      "type": "string",
+      "enum": ["PENDING_HITL", "APPROVED", "REJECTED", "EXECUTED", "EXPIRED"]
+    },
+    "requested_by_sub": {
+      "$ref": "common.schema.json#/$defs/non_empty_id"
+    },
+    "requested_by_tier": {
+      "type": "integer",
+      "enum": [2, 3]
+    },
+    "required_approver_tier": {
+      "type": "integer",
+      "const": 3
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128
+    },
+    "request_payload_hash": {
+      "$ref": "common.schema.json#/$defs/sha256_hex"
+    },
+    "request_payload": {
+      "type": "object"
+    },
+    "shadow_diff": {
+      "type": ["object", "null"]
+    },
+    "decided_by_sub": {
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/non_empty_id" },
+        { "type": "null" }
+      ]
+    },
+    "decided_by_tier": {
+      "type": ["integer", "null"],
+      "enum": [3, null]
+    },
+    "decision_reason": {
+      "type": ["string", "null"],
+      "maxLength": 512
+    },
+    "created_at": {
+      "$ref": "common.schema.json#/$defs/iso_datetime"
+    },
+    "expires_at": {
+      "$ref": "common.schema.json#/$defs/iso_datetime"
+    },
+    "decided_at": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "status": { "const": "PENDING_HITL" } },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "decided_by_sub": { "type": "null" },
+          "decided_by_tier": { "type": "null" },
+          "decided_at": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": { "enum": ["APPROVED", "REJECTED", "EXECUTED"] }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "decided_by_sub": { "$ref": "common.schema.json#/$defs/non_empty_id" },
+          "decided_by_tier": { "const": 3 },
+          "decided_at": { "$ref": "common.schema.json#/$defs/iso_datetime" }
+        }
+      }
+    }
+  ]
+}

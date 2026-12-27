@@ -12,10 +12,19 @@
     "bootstrap:keys": "node scripts/bootstrap-keys.mjs",
     "verify:bootstrap": "node scripts/verify-bootstrap.mjs",
     "typecheck": "npm run --workspaces --if-present typecheck",
-    "test:bootstrap": "node scripts/verify-bootstrap.mjs"
+    "test:bootstrap": "node scripts/verify-bootstrap.mjs",
+    "test:contracts": "npm run test --workspace=packages/contracts",
+    "db:migrate": "node infra/db/scripts/db.mjs migrate",
+    "db:seed": "node infra/db/scripts/db.mjs seed",
+    "db:verify-rls": "node infra/db/scripts/db.mjs verify-rls",
+    "db:verify-audit-chain": "node infra/db/scripts/db.mjs verify-audit-chain"
+  },
+  "dependencies": {
+    "pg": "^8.13.3"
   },
   "devDependencies": {
     "@types/node": "^25.0.0",
+    "@types/pg": "^8.11.11",
     "typescript": "^7.1.2"
   },
   "engines": {

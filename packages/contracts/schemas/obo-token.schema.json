@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://odin.local/schemas/obo-token.schema.json",
+  "title": "O.D.I.N. Ed25519 OBO Capability Token Claims",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "iss",
+    "aud",
+    "sub",
+    "tenant_id",
+    "tier",
+    "branch_id",
+    "allowed_tools",
+    "max_risk_class",
+    "shadow_mode",
+    "jti",
+    "iat",
+    "exp"
+  ],
+  "properties": {
+    "iss": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "aud": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "sub": {
+      "$ref": "common.schema.json#/$defs/non_empty_id"
+    },
+    "tenant_id": {
+      "$ref": "common.schema.json#/$defs/tenant_id"
+    },
+    "tier": {
+      "$ref": "common.schema.json#/$defs/tier"
+    },
+    "branch_id": {
+      "$ref": "common.schema.json#/$defs/branch_id"
+    },
+    "authorized_branches": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/branch_id"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "allowed_tools": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/tool_name"
+      },
+      "uniqueItems": true
+    },
+    "max_risk_class": {
+      "$ref": "common.schema.json#/$defs/risk_class"
+    },
+    "shadow_mode": {
+      "type": "boolean"
+    },
+    "jti": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "iat": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "exp": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "if": {
+    "properties": {
+      "tier": {
+        "const": 1
+      }
+    },
+    "required": ["tier"]
+  },
+  "then": {
+    "properties": {
+      "max_risk_class": {
+        "const": 0
+      }
+    }
+  }
+}
