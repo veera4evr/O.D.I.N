@@ -21,10 +21,12 @@ import {
   SagaRolledBackError,
   authorizeOboScope,
   canonicalJson,
+  computeAuditRecordHashNode,
   createMcpErpServer,
   extractBearerToken,
   sha256CanonicalHex,
   validateToolArguments,
+  verifyAuditChainRows,
   verifyOboToken,
 } from "../dist/index.js";
 
@@ -606,4 +608,99 @@ test("SagaCoordinator auto-compensates committed Class 1 steps on mid-workflow c
   assert.equal(executedCalls[0].tool_name, "erp.inventory.adjust_stock");
   assert.equal(executedCalls[1].tool_name, "erp.inventory.rollback_adjustment");
   assert.equal(executedCalls[1].arguments.target_idempotency_key, "saga-step1-adj-001");
+});
+
+test("verifyAuditChainRows validates SHA-256 chain, Tier 2 partial scope, Tier 1 redaction, and tamper detection", () => {
+  const mkRow = (overrides) => {
+    const base = {
+      event_id: randomUUID(),
+      seq_no: 1,
+      tenant_id: "tenant_retail_01",
+      branch_id: "branch_north",
+      actor_sub: "associate_north_01",
+      actor_tier: 1,
+      event_type: "POLICY_VERDICT",
+      verdict: "ALLOW",
+      tool_name: "erp.inventory.lookup",
+      risk_class: 0,
+      policy_decision_id: null,
+      obo_token_jti: null,
+      hitl_approval_id: null,
+      payload: { ok: true },
+      prev_hash: "0".repeat(64),
+      created_at: "2026-12-27T12:00:00.000Z",
+      ...overrides,
+    };
+    const record_hash = computeAuditRecordHashNode(base);
+    return { ...base, record_hash, sql_recomputed_hash: record_hash };
+  };
+
+  const r1 = mkRow({ seq_no: 1, branch_id: "branch_north" });
+  const r2 = mkRow({ seq_no: 2, branch_id: "branch_south", prev_hash: r1.record_hash });
+  const r3 = mkRow({ seq_no: 3, branch_id: "branch_north", prev_hash: r2.record_hash });
+
+  // Tier 1 redaction
+  const t1 = verifyAuditChainRows([], { actorTier: 1 });
+  assert.equal(t1.integrity.status, "RLS_REDACTED");
+  assert.equal(t1.integrity.verified, null);
+
+  // Tier 3 full valid chain
+  const t3 = verifyAuditChainRows([r1, r2, r3], { actorTier: 3, expectFullTenantChain: true });
+  assert.equal(t3.integrity.status, "VALID");
+  assert.equal(t3.integrity.verified, true);
+  assert.equal(t3.integrity.head_seq_no, 3);
+  assert.equal(t3.integrity.head_record_hash, r3.record_hash);
+
+  // Tier 2 own-branch subset (r2 hidden by RLS)
+  const t2 = verifyAuditChainRows([r1, r3], { actorTier: 2, expectFullTenantChain: false });
+  assert.equal(t2.integrity.status, "PARTIAL_BRANCH_SCOPE");
+  assert.equal(t2.integrity.verified, true);
+  assert.equal(t2.rows[1].prev_link_valid, null);
+
+  // Tampered payload fails closed
+  const tampered = verifyAuditChainRows([r1, { ...r2, payload: { hacked: true } }, r3], {
+    actorTier: 3,
+    expectFullTenantChain: true,
+  });
+  assert.equal(tampered.integrity.status, "BROKEN");
+  assert.equal(tampered.integrity.verified, false);
+  assert.equal(tampered.integrity.broken_at_seq_no, 2);
+
+  // Tier 3 sequence gap fails closed
+  const seqGap = verifyAuditChainRows([r1, r3], { actorTier: 3, expectFullTenantChain: true });
+  assert.equal(seqGap.integrity.status, "BROKEN");
+  assert.equal(seqGap.integrity.verified, false);
+});
+
+test("GET /v1/audit/logs fails closed on missing/HS256 token, missing Class 0 scope, and bad query params", async () => {
+  await withMockServer({}, async ({ baseUrl, keyBundle }) => {
+    const noAuth = await fetch(`${baseUrl}/v1/audit/logs`);
+    assert.equal(noAuth.status, 401);
+
+    // Token scoped only for Class 1 adjust_stock without Class 0 read scope
+    const writeOnlyClaims = makeClaims(keyBundle, {
+      sub: "manager_north_01",
+      tier: 2,
+      allowed_tools: ["erp.inventory.adjust_stock"],
+      max_risk_class: 1,
+    });
+    const writeOnlyJwt = signTestJwt(writeOnlyClaims, keyBundle);
+    const noReadScope = await fetch(`${baseUrl}/v1/audit/logs`, {
+      headers: { Authorization: `Bearer ${writeOnlyJwt}` },
+    });
+    assert.equal(noReadScope.status, 403);
+    const noReadBody = await noReadScope.json();
+    assert.equal(noReadBody.error, "DENY_TOOL_NOT_ALLOWED");
+
+    const readJwt = signTestJwt(makeClaims(keyBundle), keyBundle);
+    const badLimit = await fetch(`${baseUrl}/v1/audit/logs?limit=999`, {
+      headers: { Authorization: `Bearer ${readJwt}` },
+    });
+    assert.equal(badLimit.status, 400);
+
+    const badEventType = await fetch(`${baseUrl}/v1/audit/logs?event_type=NOT_A_TYPE`, {
+      headers: { Authorization: `Bearer ${readJwt}` },
+    });
+    assert.equal(badEventType.status, 400);
+  });
 });

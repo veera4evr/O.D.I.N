@@ -884,6 +884,117 @@ test("Live Neon integration: all 7 tools, RLS pre-filter, Shadow Mode, Class 1 r
         await dbClient.query("ROLLBACK");
       }
     }
+
+    // 11. OBO-authenticated RLS-scoped GET /v1/audit/logs across Tier 1, Tier 2, Tier 3, and Canary
+    // First emit a fresh branch_south event so Tier 2 North exclusion vs Tier 3 visibility is deterministic.
+    const t2SouthAuditEval = await mintOboFromPolicyEngine(
+      policyUrl,
+      { sub: "manager_south_01", tenant_id: "tenant_retail_01", tier: 2, branch_id: "branch_south" },
+      {
+        tool_name: "erp.inventory.lookup",
+        risk_class: 0,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_south",
+        shadow_mode: true,
+      },
+    );
+    assert.equal(t2SouthAuditEval.status, 200);
+
+    const t1AuditToken = await mintOboFromPolicyEngine(
+      policyUrl,
+      { sub: "associate_north_01", tenant_id: "tenant_retail_01", tier: 1, branch_id: "branch_north" },
+      {
+        tool_name: "erp.inventory.lookup",
+        risk_class: 0,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_north",
+        shadow_mode: true,
+      },
+    );
+    const t1AuditRes = await fetch(`${mcpUrl}/v1/audit/logs?limit=25`, {
+      headers: { Authorization: `Bearer ${t1AuditToken.json.obo_token}` },
+    });
+    assert.equal(t1AuditRes.status, 200);
+    const t1AuditJson = await t1AuditRes.json();
+    assert.equal(t1AuditJson.count, 0);
+    assert.deepEqual(t1AuditJson.logs, []);
+    assert.equal(t1AuditJson.chain_integrity.status, "RLS_REDACTED");
+
+    const t2AuditToken = await mintOboFromPolicyEngine(
+      policyUrl,
+      { sub: "manager_north_01", tenant_id: "tenant_retail_01", tier: 2, branch_id: "branch_north" },
+      {
+        tool_name: "erp.inventory.lookup",
+        risk_class: 0,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_north",
+        shadow_mode: true,
+      },
+    );
+    const t2AuditRes = await fetch(`${mcpUrl}/v1/audit/logs?limit=50`, {
+      headers: { Authorization: `Bearer ${t2AuditToken.json.obo_token}` },
+    });
+    assert.equal(t2AuditRes.status, 200);
+    const t2AuditJson = await t2AuditRes.json();
+    assert.ok(t2AuditJson.count >= 1);
+    assert.ok(
+      t2AuditJson.logs.every(
+        (row) => row.tenant_id === "tenant_retail_01" && row.branch_id === "branch_north" && row.sql_hash_valid && row.node_hash_valid,
+      ),
+    );
+    assert.equal(t2AuditJson.chain_integrity.verified, true);
+
+    const t3AuditToken = await mintOboFromPolicyEngine(
+      policyUrl,
+      {
+        sub: "hq_admin_01",
+        tenant_id: "tenant_retail_01",
+        tier: 3,
+        branch_id: "branch_north",
+        authorized_branches: ["branch_north", "branch_south"],
+      },
+      {
+        tool_name: "erp.inventory.lookup",
+        risk_class: 0,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_north",
+        shadow_mode: true,
+      },
+    );
+    const t3AuditRes = await fetch(`${mcpUrl}/v1/audit/logs?limit=50`, {
+      headers: { Authorization: `Bearer ${t3AuditToken.json.obo_token}` },
+    });
+    assert.equal(t3AuditRes.status, 200);
+    const t3AuditJson = await t3AuditRes.json();
+    assert.equal(t3AuditJson.chain_integrity.status, "VALID");
+    assert.equal(t3AuditJson.chain_integrity.verified, true);
+    assert.ok(t3AuditJson.logs.some((row) => row.branch_id === "branch_south"));
+    assert.ok(t3AuditJson.logs.every((row) => row.tenant_id === "tenant_retail_01"));
+
+    const canaryAuditToken = await mintOboFromPolicyEngine(
+      policyUrl,
+      {
+        sub: "canary_hq_01",
+        tenant_id: "tenant_canary_02",
+        tier: 3,
+        branch_id: "branch_east",
+        authorized_branches: ["branch_east"],
+      },
+      {
+        tool_name: "erp.inventory.lookup",
+        risk_class: 0,
+        target_tenant_id: "tenant_canary_02",
+        target_branch_id: "branch_east",
+        shadow_mode: true,
+      },
+    );
+    const canaryAuditRes = await fetch(`${mcpUrl}/v1/audit/logs?limit=50`, {
+      headers: { Authorization: `Bearer ${canaryAuditToken.json.obo_token}` },
+    });
+    assert.equal(canaryAuditRes.status, 200);
+    const canaryAuditJson = await canaryAuditRes.json();
+    assert.equal(canaryAuditJson.chain_integrity.status, "VALID");
+    assert.ok(canaryAuditJson.logs.every((row) => row.tenant_id === "tenant_canary_02"));
   } finally {
     simulateAuditFailure = false;
     await restoreSeededInventory(dbClient).catch(() => undefined);

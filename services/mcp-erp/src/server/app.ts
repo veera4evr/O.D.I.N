@@ -3,6 +3,8 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from "no
 import {
   TOOL_MANIFESTS,
   getToolManifest,
+  type AuditEventType,
+  type AuditVerdict,
   type HitlStatus,
   type KnownToolName,
   type OboTokenClaims,
@@ -16,6 +18,7 @@ import {
 } from "../auth/obo-verifier.js";
 import { RiskGateError } from "../risk-gate/errors.js";
 import { executeRiskGatedTool } from "../risk-gate/risk-gate.js";
+import { listAuditLogsWithIntegrity } from "../store/audit-repository.js";
 import { listHitlApprovals } from "../store/erp-repository.js";
 import {
   AuditPersistenceError,
@@ -359,6 +362,216 @@ export function createMcpErpServer(deps: McpErpServerDeps): Server {
             tenant_id: claims.tenant_id,
             count: result.approvals.length,
             approvals: result.approvals,
+            audit_event_id: result.auditEventId,
+          });
+        } catch (err) {
+          if (err instanceof AuditPersistenceError) {
+            sendJson(res, 503, { error: "AUDIT_PERSISTENCE_FAILED", verdict: "DENY" });
+            return;
+          }
+          throw err;
+        }
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // GET /v1/audit/logs (OBO-authenticated + PostgreSQL odin_app RLS-scoped)
+      // -----------------------------------------------------------------------
+      if (urlPath === "/v1/audit/logs") {
+        if (method !== "GET") {
+          sendJson(res, 405, { error: "METHOD_NOT_ALLOWED", verdict: "DENY" });
+          return;
+        }
+
+        let claims: OboTokenClaims;
+        try {
+          claims = verifyRequestObo(req, deps.tokenVerifier, now());
+        } catch (err) {
+          if (err instanceof OboAuthError) {
+            try {
+              const auditId = await auditAuthFailure(deps.store, urlPath, err);
+              sendJson(res, err.statusCode, {
+                error: err.reasonCode,
+                message: err.message,
+                verdict: "DENY",
+                audit_event_id: auditId,
+              });
+            } catch {
+              sendJson(res, 503, { error: "AUDIT_PERSISTENCE_FAILED", verdict: "DENY" });
+            }
+            return;
+          }
+          throw err;
+        }
+
+        const hasReadScope =
+          claims.allowed_tools.includes("erp.inventory.lookup") ||
+          claims.allowed_tools.includes("erp.docs.search") ||
+          claims.allowed_tools.includes("erp.sales.summary");
+        if (!hasReadScope) {
+          try {
+            const safeBranch = resolveSafeAuditBranch(claims);
+            const denyAudit = await deps.store.recordStandaloneAudit({
+              tenantId: claims.tenant_id,
+              branchId: safeBranch,
+              actorSub: claims.sub,
+              actorTier: claims.tier,
+              eventType: "SECURITY_VIOLATION",
+              verdict: "DENY",
+              toolName: null,
+              riskClass: null,
+              policyDecisionId: null,
+              oboTokenJti: claims.jti,
+              hitlApprovalId: null,
+              payload: {
+                route: "/v1/audit/logs",
+                reason_code: "DENY_TOOL_NOT_ALLOWED",
+                allowed_tools: claims.allowed_tools,
+              },
+            });
+            sendJson(res, 403, {
+              error: "DENY_TOOL_NOT_ALLOWED",
+              message: "OBO token lacks Class 0 read scope required to inspect audit logs.",
+              verdict: "DENY",
+              audit_event_id: denyAudit.eventId,
+            });
+          } catch {
+            sendJson(res, 503, { error: "AUDIT_PERSISTENCE_FAILED", verdict: "DENY" });
+          }
+          return;
+        }
+
+        const rawEventType = parsedUrl.searchParams.get("event_type");
+        const validEventTypes = new Set<AuditEventType>([
+          "POLICY_VERDICT",
+          "RETRIEVAL_QUERY",
+          "TOOL_EXECUTION",
+          "SHADOW_PREVIEW",
+          "CLASS1_ROLLBACK",
+          "HITL_SUBMITTED",
+          "HITL_DECISION",
+          "SECURITY_VIOLATION",
+        ]);
+        if (rawEventType !== null && !validEventTypes.has(rawEventType as AuditEventType)) {
+          sendJson(res, 400, {
+            error: "INVALID_QUERY_PARAM",
+            message: `Invalid event_type filter '${rawEventType}'.`,
+            verdict: "DENY",
+          });
+          return;
+        }
+
+        const rawVerdict = parsedUrl.searchParams.get("verdict");
+        const validVerdicts = new Set<AuditVerdict>([
+          "ALLOW",
+          "DENY",
+          "PENDING_HITL",
+          "SHADOW",
+          "ROLLED_BACK",
+          "ERROR",
+        ]);
+        if (rawVerdict !== null && !validVerdicts.has(rawVerdict as AuditVerdict)) {
+          sendJson(res, 400, {
+            error: "INVALID_QUERY_PARAM",
+            message: `Invalid verdict filter '${rawVerdict}'.`,
+            verdict: "DENY",
+          });
+          return;
+        }
+
+        const rawBranchId = parsedUrl.searchParams.get("branch_id");
+        if (rawBranchId !== null && !/^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$/.test(rawBranchId)) {
+          sendJson(res, 400, {
+            error: "INVALID_QUERY_PARAM",
+            message: `Invalid branch_id filter '${rawBranchId}'.`,
+            verdict: "DENY",
+          });
+          return;
+        }
+
+        const rawLimit = parsedUrl.searchParams.get("limit");
+        let limit = 50;
+        if (rawLimit !== null) {
+          const parsedLimit = Number(rawLimit);
+          if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+            sendJson(res, 400, {
+              error: "INVALID_QUERY_PARAM",
+              message: `limit must be an integer between 1 and 200 (got '${rawLimit}').`,
+              verdict: "DENY",
+            });
+            return;
+          }
+          limit = parsedLimit;
+        }
+
+        try {
+          const rlsBranches =
+            claims.tier === 3
+              ? claims.authorized_branches && claims.authorized_branches.length > 0
+                ? claims.authorized_branches
+                : [claims.branch_id]
+              : [claims.branch_id];
+
+          const safeAuditBranch = resolveSafeAuditBranch(claims);
+          const expectFullTenantChain =
+            claims.tier === 3 &&
+            (claims.tenant_id === "tenant_canary_02"
+              ? rlsBranches.includes("branch_east")
+              : rlsBranches.length >= 2);
+
+          const result = await deps.store.withRlsTransaction(
+            {
+              tenantId: claims.tenant_id,
+              tier: claims.tier,
+              branchId: safeAuditBranch,
+              authorizedBranches: rlsBranches,
+            },
+            async (client) => {
+              const auditReceipt = await deps.store.insertAuditInTx(client, {
+                tenantId: claims.tenant_id,
+                branchId: safeAuditBranch,
+                actorSub: claims.sub,
+                actorTier: claims.tier,
+                eventType: "RETRIEVAL_QUERY",
+                verdict: "ALLOW",
+                toolName: null,
+                riskClass: null,
+                policyDecisionId: null,
+                oboTokenJti: claims.jti,
+                hitlApprovalId: null,
+                payload: {
+                  route: "/v1/audit/logs",
+                  event_type_filter: rawEventType,
+                  verdict_filter: rawVerdict,
+                  branch_filter: rawBranchId,
+                  limit,
+                },
+              });
+
+              const logsResult = await listAuditLogsWithIntegrity(client, {
+                actorTier: claims.tier,
+                expectFullTenantChain,
+                limit,
+                ...(rawEventType !== null ? { eventType: rawEventType as AuditEventType } : {}),
+                ...(rawVerdict !== null ? { verdict: rawVerdict as AuditVerdict } : {}),
+                ...(rawBranchId !== null ? { branchId: rawBranchId } : {}),
+              });
+
+              return {
+                ...logsResult,
+                auditEventId: auditReceipt.eventId,
+              };
+            },
+          );
+
+          sendJson(res, 200, {
+            tenant_id: claims.tenant_id,
+            actor_tier: claims.tier,
+            branch_scope: rlsBranches,
+            total_visible_count: result.total_visible_count,
+            count: result.count,
+            chain_integrity: result.chain_integrity,
+            logs: result.logs,
             audit_event_id: result.auditEventId,
           });
         } catch (err) {

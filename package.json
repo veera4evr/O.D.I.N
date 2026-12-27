@@ -11,7 +11,11 @@
   "scripts": {
     "bootstrap:keys": "node scripts/bootstrap-keys.mjs",
     "verify:bootstrap": "node scripts/verify-bootstrap.mjs",
+    "dev:all": "node scripts/dev-all.mjs",
     "typecheck": "npm run --workspaces --if-present typecheck",
+    "lint:sidecar": "npm run lint --workspace=apps/sidecar-ui",
+    "build:sidecar": "npm run build --workspace=apps/sidecar-ui",
+    "test:sidecar": "npm run test --workspace=apps/sidecar-ui",
     "test:bootstrap": "node scripts/verify-bootstrap.mjs",
     "test:contracts": "npm run test --workspace=packages/contracts",
     "db:migrate": "node infra/db/scripts/db.mjs migrate",

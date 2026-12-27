@@ -12,6 +12,7 @@ export * from "./risk-gate/risk-gate.js";
 export * from "./risk-gate/saga.js";
 export * from "./server/app.js";
 export * from "./shadow/shadow-engine.js";
+export * from "./store/audit-repository.js";
 export * from "./store/erp-repository.js";
 export * from "./store/rls-db.js";
 export * from "./tools/handlers.js";
@@ -69,6 +70,7 @@ export function createMcpErpRuntime(options?: {
     issuer: config.issuer,
     audience: config.audience,
     async close(): Promise<void> {
+      server.closeIdleConnections?.();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });

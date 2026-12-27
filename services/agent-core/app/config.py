@@ -77,7 +77,7 @@ def _validate_http_url(raw_url: str, label: str) -> str:
     return trimmed
 
 
-def _parse_port(raw: str | None, default: int = 8000) -> int:
+def _parse_port(raw: str | None, default: int = 4003) -> int:
     if raw is None or not raw.strip():
         return default
     try:
@@ -241,7 +241,7 @@ def load_agent_core_config(
             url_port = str(parsed_agent.port)
 
     host = lookup("AGENT_CORE_HOST") or url_host or "127.0.0.1"
-    port = _parse_port(lookup("AGENT_CORE_PORT") or url_port, default=8000)
+    port = _parse_port(lookup("AGENT_CORE_PORT") or url_port, default=4003)
 
     # Default strictly to "deterministic" unless ODIN_LLM_PROVIDER is explicitly set
     # (or LLM_PROVIDER is set in agent-core/.env / process overrides).

@@ -77,6 +77,7 @@ export function createPolicyEngineRuntime(options?: {
     host,
     port,
     async close(): Promise<void> {
+      server.closeIdleConnections?.();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
