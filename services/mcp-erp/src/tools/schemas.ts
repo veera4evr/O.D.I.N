@@ -1,0 +1,324 @@
+import fs from "node:fs";
+import path from "node:path";
+import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
+import addFormatsPlugin from "ajv-formats";
+import {
+  SCHEMAS_DIR,
+  type KnownToolName,
+  type ValidationResult,
+} from "@odin/contracts";
+
+const addFormats = addFormatsPlugin as unknown as (ajv: Ajv2020) => Ajv2020;
+
+const ajv = new Ajv2020({
+  allErrors: true,
+  strict: true,
+  allowUnionTypes: true,
+});
+addFormats(ajv);
+
+const commonSchema = JSON.parse(
+  fs.readFileSync(path.join(SCHEMAS_DIR, "common.schema.json"), "utf8"),
+) as Record<string, unknown>;
+ajv.addSchema(commonSchema);
+
+const SKU_PATTERN = "^[A-Za-z0-9._-]+$";
+
+export const TOOL_ARGUMENT_SCHEMAS: Readonly<Record<KnownToolName, Record<string, unknown>>> = Object.freeze({
+  "erp.inventory.lookup": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      sku: { type: "string", minLength: 1, maxLength: 64, pattern: SKU_PATTERN },
+      category: { type: "string", minLength: 1, maxLength: 128 },
+      limit: { type: "integer", minimum: 1, maximum: 100 },
+    },
+  },
+  "erp.sales.summary": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      business_date: { type: "string", format: "date" },
+      from_date: { type: "string", format: "date" },
+      to_date: { type: "string", format: "date" },
+      limit: { type: "integer", minimum: 1, maximum: 90 },
+    },
+  },
+  "erp.docs.search": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      query: { type: "string", minLength: 1, maxLength: 512 },
+      doc_code: { type: "string", minLength: 1, maxLength: 64, pattern: SKU_PATTERN },
+      query_embedding: {
+        type: "array",
+        items: { type: "number" },
+        minItems: 384,
+        maxItems: 384,
+      },
+      limit: { type: "integer", minimum: 1, maximum: 20 },
+    },
+  },
+  "erp.inventory.adjust_stock": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    required: ["sku", "delta", "reason"],
+    properties: {
+      sku: { type: "string", minLength: 1, maxLength: 64, pattern: SKU_PATTERN },
+      delta: { type: "integer", minimum: -500, maximum: 500, not: { const: 0 } },
+      reason: { type: "string", minLength: 1, maxLength: 256 },
+    },
+  },
+  "erp.inventory.rollback_adjustment": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    required: ["target_idempotency_key", "reason"],
+    properties: {
+      target_idempotency_key: { type: "string", minLength: 8, maxLength: 128 },
+      reason: { type: "string", minLength: 1, maxLength: 256 },
+    },
+  },
+  "erp.pricing.override": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    required: ["sku", "new_price_cents", "reason"],
+    properties: {
+      sku: { type: "string", minLength: 1, maxLength: 64, pattern: SKU_PATTERN },
+      new_price_cents: { type: "integer", minimum: 1, maximum: 10_000_000 },
+      reason: { type: "string", minLength: 1, maxLength: 256 },
+    },
+  },
+  "erp.inventory.transfer_interbranch": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    required: ["sku", "from_branch", "to_branch", "quantity", "reason"],
+    properties: {
+      sku: { type: "string", minLength: 1, maxLength: 64, pattern: SKU_PATTERN },
+      from_branch: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/branch_id" },
+      to_branch: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/branch_id" },
+      quantity: { type: "integer", minimum: 1, maximum: 10_000 },
+      reason: { type: "string", minLength: 1, maxLength: 256 },
+    },
+  },
+});
+
+const rollbackEndpointSchema = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  type: "object",
+  additionalProperties: false,
+  required: ["branch_id", "idempotency_key", "target_idempotency_key", "reason"],
+  properties: {
+    invocation_id: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/uuid" },
+    tenant_id: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/tenant_id" },
+    branch_id: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/branch_id" },
+    idempotency_key: { type: "string", minLength: 8, maxLength: 128 },
+    target_idempotency_key: { type: "string", minLength: 8, maxLength: 128 },
+    reason: { type: "string", minLength: 1, maxLength: 256 },
+    shadow_mode: { type: "boolean" },
+  },
+} as const;
+
+const mcpJsonRpcRequestSchema = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  type: "object",
+  additionalProperties: false,
+  required: ["jsonrpc", "id", "method"],
+  properties: {
+    jsonrpc: { const: "2.0" },
+    id: {
+      oneOf: [
+        { type: "string", minLength: 1, maxLength: 128 },
+        { type: "integer" },
+      ],
+    },
+    method: { type: "string", minLength: 1, maxLength: 64 },
+    params: { type: "object" },
+  },
+} as const;
+
+const mcpToolsCallParamsSchema = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  type: "object",
+  additionalProperties: false,
+  required: ["name", "arguments"],
+  properties: {
+    name: { type: "string", minLength: 1, maxLength: 128 },
+    arguments: { type: "object" },
+    branch_id: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/branch_id" },
+    idempotency_key: { type: ["string", "null"], minLength: 8, maxLength: 128 },
+    hitl_approval_id: { type: ["string", "null"], format: "uuid" },
+    shadow_mode: { type: "boolean" },
+    // Explicitly allow _meta in transport schema ONLY so we can verify/ignore it deterministically
+    // without breaking strict MCP clients; auth/routing NEVER reads _meta or clientInfo.
+    _meta: { type: "object" },
+  },
+} as const;
+
+const compiledToolValidators = new Map<KnownToolName, ValidateFunction>();
+for (const [toolName, schema] of Object.entries(TOOL_ARGUMENT_SCHEMAS) as Array<
+  [KnownToolName, Record<string, unknown>]
+>) {
+  compiledToolValidators.set(toolName, ajv.compile(schema));
+}
+
+const validateRollbackEndpointFn = ajv.compile(rollbackEndpointSchema);
+const validateMcpRpcFn = ajv.compile(mcpJsonRpcRequestSchema);
+const validateMcpToolsCallParamsFn = ajv.compile(mcpToolsCallParamsSchema);
+
+function formatErrors(fn: ValidateFunction): string[] {
+  return (fn.errors ?? []).map((err) => `${err.instancePath || "/"}: ${err.message ?? "invalid"}`);
+}
+
+export interface InventoryLookupArgs {
+  sku?: string;
+  category?: string;
+  limit?: number;
+}
+
+export interface SalesSummaryArgs {
+  business_date?: string;
+  from_date?: string;
+  to_date?: string;
+  limit?: number;
+}
+
+export interface DocsSearchArgs {
+  query?: string;
+  doc_code?: string;
+  query_embedding?: number[];
+  limit?: number;
+}
+
+export interface AdjustStockArgs {
+  sku: string;
+  delta: number;
+  reason: string;
+}
+
+export interface RollbackAdjustmentArgs {
+  target_idempotency_key: string;
+  reason: string;
+}
+
+export interface PricingOverrideArgs {
+  sku: string;
+  new_price_cents: number;
+  reason: string;
+}
+
+export interface TransferInterbranchArgs {
+  sku: string;
+  from_branch: string;
+  to_branch: string;
+  quantity: number;
+  reason: string;
+}
+
+export interface RollbackEndpointRequest {
+  invocation_id?: string;
+  tenant_id?: string;
+  branch_id: string;
+  idempotency_key: string;
+  target_idempotency_key: string;
+  reason: string;
+  shadow_mode?: boolean;
+}
+
+export interface McpJsonRpcRequest {
+  jsonrpc: "2.0";
+  id: string | number;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface McpToolsCallParams {
+  name: string;
+  arguments: Record<string, unknown>;
+  branch_id?: string;
+  idempotency_key?: string | null;
+  hitl_approval_id?: string | null;
+  shadow_mode?: boolean;
+  _meta?: Record<string, unknown>;
+}
+
+export interface ToolArgumentMap {
+  "erp.inventory.lookup": InventoryLookupArgs;
+  "erp.sales.summary": SalesSummaryArgs;
+  "erp.docs.search": DocsSearchArgs;
+  "erp.inventory.adjust_stock": AdjustStockArgs;
+  "erp.inventory.rollback_adjustment": RollbackAdjustmentArgs;
+  "erp.pricing.override": PricingOverrideArgs;
+  "erp.inventory.transfer_interbranch": TransferInterbranchArgs;
+}
+
+export function validateToolArguments<K extends KnownToolName>(
+  toolName: K,
+  args: unknown,
+): ValidationResult<ToolArgumentMap[K]> {
+  const fn = compiledToolValidators.get(toolName);
+  if (!fn) {
+    return { ok: false, errors: [`No argument validator for tool '${toolName}'`] };
+  }
+  if (!fn(args)) {
+    return { ok: false, errors: formatErrors(fn) };
+  }
+
+  if (toolName === "erp.docs.search") {
+    const rec = args as DocsSearchArgs;
+    if (rec.query_embedding !== undefined) {
+      for (let i = 0; i < rec.query_embedding.length; i += 1) {
+        const val = rec.query_embedding[i];
+        if (typeof val !== "number" || !Number.isFinite(val)) {
+          return {
+            ok: false,
+            errors: [`/query_embedding/${i}: must be a finite number`],
+          };
+        }
+      }
+    }
+  }
+
+  if (toolName === "erp.inventory.transfer_interbranch") {
+    const rec = args as TransferInterbranchArgs;
+    if (rec.from_branch === rec.to_branch) {
+      return {
+        ok: false,
+        errors: ["/to_branch: to_branch must differ from from_branch"],
+      };
+    }
+  }
+
+  return { ok: true, value: args as ToolArgumentMap[K] };
+}
+
+export function validateRollbackEndpointInput(
+  input: unknown,
+): ValidationResult<RollbackEndpointRequest> {
+  if (!validateRollbackEndpointFn(input)) {
+    return { ok: false, errors: formatErrors(validateRollbackEndpointFn) };
+  }
+  return { ok: true, value: input as RollbackEndpointRequest };
+}
+
+export function validateMcpJsonRpcInput(input: unknown): ValidationResult<McpJsonRpcRequest> {
+  if (!validateMcpRpcFn(input)) {
+    return { ok: false, errors: formatErrors(validateMcpRpcFn) };
+  }
+  return { ok: true, value: input as McpJsonRpcRequest };
+}
+
+export function validateMcpToolsCallParams(
+  input: unknown,
+): ValidationResult<McpToolsCallParams> {
+  if (!validateMcpToolsCallParamsFn(input)) {
+    return { ok: false, errors: formatErrors(validateMcpToolsCallParamsFn) };
+  }
+  return { ok: true, value: input as McpToolsCallParams };
+}

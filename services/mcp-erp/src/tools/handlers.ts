@@ -1,0 +1,499 @@
+import type { PoolClient } from "pg";
+import { RiskGateError } from "../risk-gate/errors.js";
+import {
+  getIdempotencyEntryForUpdate,
+  getInventoryForUpdate,
+  insertIdempotencyEntry,
+  lookupInventory,
+  markIdempotencyRolledBack,
+  querySalesDaily,
+  searchErpDocumentsPreFiltered,
+  updateInventoryQuantity,
+  updateInventoryUnitPrice,
+  upsertTransferredInventory,
+} from "../store/erp-repository.js";
+import type {
+  AdjustStockArgs,
+  DocsSearchArgs,
+  InventoryLookupArgs,
+  PricingOverrideArgs,
+  RollbackAdjustmentArgs,
+  SalesSummaryArgs,
+  TransferInterbranchArgs,
+} from "./schemas.js";
+
+export async function handleInventoryLookup(
+  client: PoolClient,
+  params: { tenantId: string; branchId: string; args: InventoryLookupArgs },
+): Promise<Record<string, unknown>> {
+  const rows = await lookupInventory(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    ...(params.args.sku !== undefined ? { sku: params.args.sku } : {}),
+    ...(params.args.category !== undefined ? { category: params.args.category } : {}),
+    limit: params.args.limit ?? 50,
+  });
+  return {
+    tenant_id: params.tenantId,
+    branch_id: params.branchId,
+    count: rows.length,
+    items: rows,
+  };
+}
+
+export async function handleSalesSummary(
+  client: PoolClient,
+  params: { tenantId: string; branchId: string; args: SalesSummaryArgs },
+): Promise<Record<string, unknown>> {
+  const rows = await querySalesDaily(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    ...(params.args.business_date !== undefined ? { businessDate: params.args.business_date } : {}),
+    ...(params.args.from_date !== undefined ? { fromDate: params.args.from_date } : {}),
+    ...(params.args.to_date !== undefined ? { toDate: params.args.to_date } : {}),
+    limit: params.args.limit ?? 30,
+  });
+
+  let totalRevenueCents = 0n;
+  let totalTransactions = 0;
+  let marginSumBps = 0;
+  for (const row of rows) {
+    totalRevenueCents += BigInt(row.gross_revenue_cents);
+    totalTransactions += row.transactions_count;
+    marginSumBps += row.gross_margin_bps;
+  }
+
+  return {
+    tenant_id: params.tenantId,
+    branch_id: params.branchId,
+    days_count: rows.length,
+    total_gross_revenue_cents: totalRevenueCents.toString(),
+    avg_gross_margin_bps: rows.length > 0 ? Math.round(marginSumBps / rows.length) : 0,
+    total_transactions: totalTransactions,
+    daily_records: rows,
+  };
+}
+
+export async function handleDocsSearch(
+  client: PoolClient,
+  params: { tenantId: string; actorTier: number; branchId: string; args: DocsSearchArgs },
+): Promise<Record<string, unknown>> {
+  const rows = await searchErpDocumentsPreFiltered(client, {
+    tenantId: params.tenantId,
+    actorTier: params.actorTier,
+    branchId: params.branchId,
+    ...(params.args.doc_code !== undefined ? { docCode: params.args.doc_code } : {}),
+    ...(params.args.query !== undefined ? { queryText: params.args.query } : {}),
+    ...(params.args.query_embedding !== undefined
+      ? { queryEmbedding: params.args.query_embedding }
+      : {}),
+    limit: params.args.limit ?? 5,
+  });
+
+  return {
+    tenant_id: params.tenantId,
+    branch_id: params.branchId,
+    max_tier: params.actorTier,
+    count: rows.length,
+    documents: rows,
+  };
+}
+
+export async function handleAdjustStockLive(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly actorTier: 2 | 3;
+    readonly idempotencyKey: string;
+    readonly requestHash: string;
+    readonly args: AdjustStockArgs;
+  },
+): Promise<{
+  readonly preImage: Record<string, unknown>;
+  readonly postImage: Record<string, unknown>;
+  readonly result: Record<string, unknown>;
+}> {
+  const current = await getInventoryForUpdate(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    sku: params.args.sku,
+  });
+  if (!current) {
+    throw new RiskGateError({
+      statusCode: 404,
+      errorCode: "SKU_NOT_FOUND",
+      message: `SKU '${params.args.sku}' not found in branch '${params.branchId}'.`,
+      auditEventType: "TOOL_EXECUTION",
+      auditVerdict: "ERROR",
+      toolName: "erp.inventory.adjust_stock",
+      riskClass: 1,
+    });
+  }
+
+  const nextQuantity = current.quantity + params.args.delta;
+  if (nextQuantity < 0) {
+    throw new RiskGateError({
+      statusCode: 422,
+      errorCode: "NEGATIVE_STOCK_FORBIDDEN",
+      message: `Adjustment delta ${params.args.delta} would result in negative quantity (${nextQuantity}) for '${params.args.sku}'.`,
+      auditEventType: "TOOL_EXECUTION",
+      auditVerdict: "DENY",
+      toolName: "erp.inventory.adjust_stock",
+      riskClass: 1,
+    });
+  }
+
+  const preImage: Record<string, unknown> = {
+    id: current.id,
+    tenant_id: current.tenant_id,
+    branch_id: current.branch_id,
+    sku: current.sku,
+    quantity: current.quantity,
+    unit_price_cents: current.unit_price_cents,
+  };
+
+  const updated = await updateInventoryQuantity(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    sku: params.args.sku,
+    nextQuantity,
+  });
+
+  const postImage: Record<string, unknown> = {
+    id: updated.id,
+    tenant_id: updated.tenant_id,
+    branch_id: updated.branch_id,
+    sku: updated.sku,
+    quantity: updated.quantity,
+    unit_price_cents: updated.unit_price_cents,
+    delta: params.args.delta,
+    reason: params.args.reason,
+  };
+
+  await insertIdempotencyEntry(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    idempotencyKey: params.idempotencyKey,
+    toolName: "erp.inventory.adjust_stock",
+    requestHash: params.requestHash,
+    status: "APPLIED",
+    preImage,
+    postImage,
+    requiredTier: params.actorTier,
+  });
+
+  return {
+    preImage,
+    postImage,
+    result: {
+      simulated: false,
+      replayed: false,
+      idempotency_key: params.idempotencyKey,
+      pre_image: preImage,
+      post_image: postImage,
+    },
+  };
+}
+
+/**
+ * Refinement #2: Atomically locks BOTH target `idempotency_ledger` row and `erp_inventory` row
+ * with `SELECT ... FOR UPDATE` inside the same transaction; fails closed with `409 Conflict`
+ * if target is already `ROLLED_BACK` or if live stock drifted from `post_image`.
+ */
+export async function handleRollbackAdjustmentLive(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly actorTier: 2 | 3;
+    readonly idempotencyKey: string;
+    readonly requestHash: string;
+    readonly args: RollbackAdjustmentArgs;
+  },
+): Promise<{
+  readonly preImage: Record<string, unknown>;
+  readonly postImage: Record<string, unknown>;
+  readonly result: Record<string, unknown>;
+}> {
+  const targetLedger = await getIdempotencyEntryForUpdate(client, {
+    tenantId: params.tenantId,
+    toolName: "erp.inventory.adjust_stock",
+    idempotencyKey: params.args.target_idempotency_key,
+  });
+  if (!targetLedger) {
+    throw new RiskGateError({
+      statusCode: 404,
+      errorCode: "ROLLBACK_TARGET_NOT_FOUND",
+      message: `No adjustment entry found for idempotency_key '${params.args.target_idempotency_key}'.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "ERROR",
+      toolName: "erp.inventory.rollback_adjustment",
+      riskClass: 1,
+    });
+  }
+
+  if (targetLedger.branch_id !== params.branchId) {
+    throw new RiskGateError({
+      statusCode: 403,
+      errorCode: "DENY_CROSS_BRANCH",
+      message: `Target adjustment belongs to branch '${targetLedger.branch_id}', not '${params.branchId}'.`,
+      auditEventType: "SECURITY_VIOLATION",
+      auditVerdict: "DENY",
+      toolName: "erp.inventory.rollback_adjustment",
+      riskClass: 1,
+    });
+  }
+
+  if (targetLedger.status !== "APPLIED") {
+    throw new RiskGateError({
+      statusCode: 409,
+      errorCode: "ALREADY_ROLLED_BACK",
+      message: `Target adjustment '${params.args.target_idempotency_key}' has status '${targetLedger.status}' and cannot be rolled back again.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "DENY",
+      toolName: "erp.inventory.rollback_adjustment",
+      riskClass: 1,
+    });
+  }
+
+  const preSku = String(targetLedger.pre_image?.sku ?? "");
+  const preQty = Number(targetLedger.pre_image?.quantity);
+  const postQty = Number(targetLedger.post_image?.quantity);
+  if (!preSku || !Number.isInteger(preQty) || !Number.isInteger(postQty)) {
+    throw new RiskGateError({
+      statusCode: 409,
+      errorCode: "CORRUPT_LEDGER_IMAGE",
+      message: "Target idempotency_ledger row lacks valid pre_image/post_image.",
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "ERROR",
+      toolName: "erp.inventory.rollback_adjustment",
+      riskClass: 1,
+    });
+  }
+
+  const current = await getInventoryForUpdate(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    sku: preSku,
+  });
+  if (!current) {
+    throw new RiskGateError({
+      statusCode: 404,
+      errorCode: "SKU_NOT_FOUND",
+      message: `SKU '${preSku}' not found in branch '${params.branchId}'.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "ERROR",
+      toolName: "erp.inventory.rollback_adjustment",
+      riskClass: 1,
+    });
+  }
+
+  if (current.quantity !== postQty) {
+    throw new RiskGateError({
+      statusCode: 409,
+      errorCode: "ROLLBACK_STOCK_DRIFT",
+      message: `Live stock (${current.quantity}) drifted from recorded post_image (${postQty}) for '${preSku}'.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "DENY",
+      toolName: "erp.inventory.rollback_adjustment",
+      riskClass: 1,
+    });
+  }
+
+  const preImage: Record<string, unknown> = {
+    branch_id: current.branch_id,
+    sku: current.sku,
+    quantity: current.quantity,
+    target_idempotency_key: params.args.target_idempotency_key,
+  };
+
+  const restored = await updateInventoryQuantity(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    sku: preSku,
+    nextQuantity: preQty,
+  });
+
+  await markIdempotencyRolledBack(client, targetLedger.id);
+
+  const postImage: Record<string, unknown> = {
+    branch_id: restored.branch_id,
+    sku: restored.sku,
+    quantity: restored.quantity,
+    restored_from_idempotency_key: params.args.target_idempotency_key,
+    reason: params.args.reason,
+  };
+
+  await insertIdempotencyEntry(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    idempotencyKey: params.idempotencyKey,
+    toolName: "erp.inventory.rollback_adjustment",
+    requestHash: params.requestHash,
+    status: "APPLIED",
+    preImage,
+    postImage,
+    requiredTier: params.actorTier,
+  });
+
+  return {
+    preImage,
+    postImage,
+    result: {
+      simulated: false,
+      replayed: false,
+      rolled_back: true,
+      target_idempotency_key: params.args.target_idempotency_key,
+      idempotency_key: params.idempotencyKey,
+      pre_image: preImage,
+      post_image: postImage,
+    },
+  };
+}
+
+export async function handlePricingOverrideLive(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly args: PricingOverrideArgs;
+  },
+): Promise<{
+  readonly preImage: Record<string, unknown>;
+  readonly postImage: Record<string, unknown>;
+}> {
+  const current = await getInventoryForUpdate(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    sku: params.args.sku,
+  });
+  if (!current) {
+    throw new RiskGateError({
+      statusCode: 404,
+      errorCode: "SKU_NOT_FOUND",
+      message: `SKU '${params.args.sku}' not found in branch '${params.branchId}'.`,
+      auditEventType: "TOOL_EXECUTION",
+      auditVerdict: "ERROR",
+      toolName: "erp.pricing.override",
+      riskClass: 2,
+    });
+  }
+
+  const preImage: Record<string, unknown> = {
+    branch_id: current.branch_id,
+    sku: current.sku,
+    unit_price_cents: current.unit_price_cents,
+  };
+
+  const updated = await updateInventoryUnitPrice(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    sku: params.args.sku,
+    newPriceCents: params.args.new_price_cents,
+  });
+
+  const postImage: Record<string, unknown> = {
+    branch_id: updated.branch_id,
+    sku: updated.sku,
+    unit_price_cents: updated.unit_price_cents,
+    reason: params.args.reason,
+  };
+
+  return { preImage, postImage };
+}
+
+export async function handleTransferInterbranchLive(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly args: TransferInterbranchArgs;
+  },
+): Promise<{
+  readonly preImage: Record<string, unknown>;
+  readonly postImage: Record<string, unknown>;
+}> {
+  // Acquire row locks in deterministic branch order to avoid cross-branch deadlocks.
+  const orderedBranches = [params.args.from_branch, params.args.to_branch].sort();
+  let sourceBefore = null;
+  let destBefore = null;
+
+  for (const branch of orderedBranches) {
+    const row = await getInventoryForUpdate(client, {
+      tenantId: params.tenantId,
+      branchId: branch,
+      sku: params.args.sku,
+    });
+    if (branch === params.args.from_branch) {
+      sourceBefore = row;
+    } else {
+      destBefore = row;
+    }
+  }
+
+  if (!sourceBefore) {
+    throw new RiskGateError({
+      statusCode: 404,
+      errorCode: "SKU_NOT_FOUND",
+      message: `Source SKU '${params.args.sku}' not found in branch '${params.args.from_branch}'.`,
+      auditEventType: "TOOL_EXECUTION",
+      auditVerdict: "ERROR",
+      toolName: "erp.inventory.transfer_interbranch",
+      riskClass: 2,
+    });
+  }
+
+  if (sourceBefore.quantity < params.args.quantity) {
+    throw new RiskGateError({
+      statusCode: 422,
+      errorCode: "INSUFFICIENT_STOCK",
+      message: `Insufficient stock in '${params.args.from_branch}' for '${params.args.sku}': have ${sourceBefore.quantity}, requested ${params.args.quantity}.`,
+      auditEventType: "TOOL_EXECUTION",
+      auditVerdict: "DENY",
+      toolName: "erp.inventory.transfer_interbranch",
+      riskClass: 2,
+    });
+  }
+
+  const preImage: Record<string, unknown> = {
+    sku: params.args.sku,
+    from_branch: {
+      branch_id: sourceBefore.branch_id,
+      quantity: sourceBefore.quantity,
+    },
+    to_branch: {
+      branch_id: params.args.to_branch,
+      quantity: destBefore ? destBefore.quantity : 0,
+    },
+  };
+
+  const sourceAfter = await updateInventoryQuantity(client, {
+    tenantId: params.tenantId,
+    branchId: params.args.from_branch,
+    sku: params.args.sku,
+    nextQuantity: sourceBefore.quantity - params.args.quantity,
+  });
+
+  const destAfter = await upsertTransferredInventory(client, {
+    tenantId: params.tenantId,
+    targetBranchId: params.args.to_branch,
+    sourceTemplate: sourceBefore,
+    addedQuantity: params.args.quantity,
+  });
+
+  const postImage: Record<string, unknown> = {
+    sku: params.args.sku,
+    from_branch: {
+      branch_id: sourceAfter.branch_id,
+      quantity: sourceAfter.quantity,
+    },
+    to_branch: {
+      branch_id: destAfter.branch_id,
+      quantity: destAfter.quantity,
+    },
+    quantity_transferred: params.args.quantity,
+    reason: params.args.reason,
+  };
+
+  return { preImage, postImage };
+}
