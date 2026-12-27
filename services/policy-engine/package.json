@@ -3,7 +3,26 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "npm run build && node --test tests/unit.test.mjs",
+    "test:integration": "npm run build && node --test tests/integration-neon.test.mjs",
+    "test": "npm run build && node --test tests/unit.test.mjs tests/integration-neon.test.mjs",
+    "start": "npm run build && node dist/index.js"
+  },
+  "dependencies": {
+    "@odin/contracts": "0.1.0",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "pg": "^8.13.3"
   }
 }
