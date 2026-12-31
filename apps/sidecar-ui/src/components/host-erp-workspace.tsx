@@ -39,9 +39,15 @@ export function HostErpWorkspace({
   loading,
   maskedToolsOverride,
 }: HostErpWorkspaceProps) {
-  const salesSummary = workspace?.sales.summaries[0] ?? null;
-  const inventoryItems = workspace?.inventory.items ?? [];
-  const tools = workspace?.tools_manifest ?? [];
+  const boundWorkspace =
+    workspace &&
+    workspace.served_for_persona_id === activePersona.id &&
+    workspace.served_for_tenant_id === activePersona.principal.tenant_id
+      ? workspace
+      : null;
+  const salesSummary = boundWorkspace?.sales.summaries[0] ?? null;
+  const inventoryItems = boundWorkspace?.inventory.items ?? [];
+  const tools = boundWorkspace?.tools_manifest ?? [];
 
   return (
     <section className="flex flex-col gap-4" aria-label="Host Retail ERP Workspace">
@@ -93,7 +99,24 @@ export function HostErpWorkspace({
 
       {/* Bento Row 1: Confidential Branch KPIs (Tier 2+ only — proves live 403 redaction for Tier 1) */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-        {workspace && !workspace.sales.ok ? (
+        {boundWorkspace === null ? (
+          <>
+            {["Daily Gross Revenue", "Gross Margin", "Transactions"].map((label) => (
+              <div
+                key={label}
+                data-testid="workspace-kpi-skeleton"
+                className="odin-glass animate-pulse rounded-2xl p-4"
+              >
+                <div className="flex items-center justify-between text-xs text-slate-500">
+                  <span>{label}</span>
+                  <div className="h-4 w-4 rounded bg-white/10" />
+                </div>
+                <div className="mt-3 h-7 w-28 rounded-lg bg-white/10" />
+                <div className="mt-2 h-3.5 w-36 rounded bg-white/[0.06]" />
+              </div>
+            ))}
+          </>
+        ) : !boundWorkspace.sales.ok ? (
           <div className="odin-glass col-span-1 rounded-2xl border-rose-500/35 p-4 md:col-span-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-3">
@@ -106,13 +129,13 @@ export function HostErpWorkspace({
                       Branch Confidential Revenue &amp; Margin Ledger
                     </span>
                     <StatusBadge
-                      label={`HTTP ${workspace.sales.status} · ${workspace.sales.reason_code ?? "DENY"}`}
+                      label={`HTTP ${boundWorkspace.sales.status} · ${boundWorkspace.sales.reason_code ?? "DENY"}`}
                       tone="deny"
                       compact
                     />
                   </div>
                   <p className="text-xs text-rose-200/90">
-                    {workspace.sales.error ??
+                    {boundWorkspace.sales.error ??
                       "Access blocked deterministically by Policy Engine / PostgreSQL RLS."}
                   </p>
                 </div>
@@ -131,10 +154,10 @@ export function HostErpWorkspace({
               </div>
               <div className="mt-2 font-mono text-2xl font-bold text-white tabular-nums">
                 {loading
-                  ? "Loading..."
+                  ? "Syncing..."
                   : salesSummary
                     ? formatCents(salesSummary.total_gross_revenue_cents)
-                    : "$0.00"}
+                    : "—"}
               </div>
               <div className="mt-1 font-mono text-[11px] text-emerald-300">
                 {salesSummary ? `${salesSummary.branch_id} · branch_confidential` : "Awaiting sync"}
@@ -148,10 +171,10 @@ export function HostErpWorkspace({
               </div>
               <div className="mt-2 font-mono text-2xl font-bold text-white tabular-nums">
                 {loading
-                  ? "Loading..."
+                  ? "Syncing..."
                   : salesSummary
                     ? `${(salesSummary.avg_gross_margin_bps / 100).toFixed(2)}%`
-                    : "0.00%"}
+                    : "—"}
               </div>
               <div className="mt-1 font-mono text-[11px] text-cyan-300">
                 {salesSummary ? `${salesSummary.avg_gross_margin_bps} bps` : "—"}
@@ -164,7 +187,7 @@ export function HostErpWorkspace({
                 <Database className="h-4 w-4 text-indigo-300" />
               </div>
               <div className="mt-2 font-mono text-2xl font-bold text-white tabular-nums">
-                {loading ? "Loading..." : salesSummary ? salesSummary.total_transactions : 0}
+                {loading ? "Syncing..." : salesSummary ? salesSummary.total_transactions : "—"}
               </div>
               <div className="mt-1 truncate text-[11px] text-slate-400">
                 {salesSummary?.daily_records[0]?.notes ?? "RLS-verified daily ledger"}
@@ -187,21 +210,54 @@ export function HostErpWorkspace({
             </span>
           </div>
           <span className="font-mono text-[11px] text-slate-400">
-            {workspace?.inventory.ok ? `${inventoryItems.length} SKUs in RLS scope` : "RLS Denied"}
+            {boundWorkspace === null
+              ? "Syncing RLS scope..."
+              : boundWorkspace.inventory.ok
+                ? `${inventoryItems.length} SKUs in RLS scope`
+                : "RLS Denied"}
           </span>
         </div>
 
-        {workspace && !workspace.inventory.ok ? (
+        {boundWorkspace !== null && !boundWorkspace.inventory.ok ? (
           <div className="flex items-start gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4">
             <AlertOctagon className="mt-0.5 h-5 w-5 shrink-0 text-rose-300" />
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <span className="font-mono text-xs font-bold text-rose-200">
-                  HTTP {workspace.inventory.status} · {workspace.inventory.reason_code ?? "DENY"}
+                  HTTP {boundWorkspace.inventory.status} · {boundWorkspace.inventory.reason_code ?? "DENY"}
                 </span>
               </div>
-              <p className="text-xs text-rose-100/90">{workspace.inventory.error}</p>
+              <p className="text-xs text-rose-100/90">{boundWorkspace.inventory.error}</p>
             </div>
+          </div>
+        ) : boundWorkspace === null ? (
+          <div className="overflow-x-auto" data-testid="workspace-inventory-skeleton">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-white/10 font-mono text-[10px] tracking-wider text-slate-400 uppercase">
+                  <th className="py-2 pr-3">SKU</th>
+                  <th className="py-2 pr-3">Product</th>
+                  <th className="py-2 pr-3">Category</th>
+                  <th className="py-2 pr-3 text-right">Qty</th>
+                  <th className="py-2 pr-3 text-right">Reorder</th>
+                  <th className="py-2 pr-3 text-right">Unit Price</th>
+                  <th className="py-2 text-right">Scope</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.06]">
+                {[0, 1, 2].map((rowIdx) => (
+                  <tr key={rowIdx} className="animate-pulse">
+                    <td className="py-3 pr-3"><div className="h-3.5 w-24 rounded bg-white/10" /></td>
+                    <td className="py-3 pr-3"><div className="h-3.5 w-36 rounded bg-white/10" /></td>
+                    <td className="py-3 pr-3"><div className="h-3.5 w-20 rounded bg-white/[0.07]" /></td>
+                    <td className="py-3 pr-3"><div className="ml-auto h-3.5 w-10 rounded bg-white/10" /></td>
+                    <td className="py-3 pr-3"><div className="ml-auto h-3.5 w-10 rounded bg-white/[0.07]" /></td>
+                    <td className="py-3 pr-3"><div className="ml-auto h-3.5 w-14 rounded bg-white/10" /></td>
+                    <td className="py-3"><div className="ml-auto h-4 w-24 rounded bg-white/[0.07]" /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -276,7 +332,22 @@ export function HostErpWorkspace({
         </div>
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
-          {tools.map((tool) => {
+          {boundWorkspace === null && tools.length === 0
+            ? [0, 1, 2, 3, 4, 5].map((idx) => (
+                <div
+                  key={idx}
+                  data-testid="workspace-tools-skeleton"
+                  className="odin-glass-subtle animate-pulse rounded-xl p-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="h-3.5 w-32 rounded bg-white/10" />
+                    <div className="h-4 w-20 rounded bg-white/[0.08]" />
+                  </div>
+                  <div className="mt-2 h-3 w-full rounded bg-white/[0.06]" />
+                  <div className="mt-3 h-3 w-28 rounded bg-white/[0.06]" />
+                </div>
+              ))
+            : tools.map((tool) => {
             const actorTier = activePersona.principal.tier ?? 1;
             const tierEligible =
               actorTier >= tool.min_tier && (actorTier > 1 || tool.risk_class === 0);

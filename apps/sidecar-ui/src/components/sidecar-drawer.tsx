@@ -6,6 +6,7 @@ import type {
   AuditLogsResponse,
   HitlApprovalRow,
   HitlResumeResponse,
+  PersonaId,
   PersonaPreset,
   RollbackResponse,
 } from "@/lib/types";
@@ -23,11 +24,11 @@ interface SidecarDrawerProps {
   readonly activeTab: SidecarTab;
   readonly onChangeTab: (tab: SidecarTab) => void;
   readonly activePersona: PersonaPreset;
-  readonly tenantShadowMode: boolean;
+  readonly tenantShadowMode: boolean | null;
   readonly lastQueryResult: AgentQueryResponse | null;
   readonly shadowDiff: Record<string, unknown> | null;
   readonly shadowSourceLabel: string | null;
-  readonly approvals: HitlApprovalRow[];
+  readonly approvals: HitlApprovalRow[] | null;
   readonly approvalsLoading: boolean;
   readonly hitlStatusFilter: string;
   readonly onChangeHitlStatusFilter: (status: string) => void;
@@ -37,11 +38,11 @@ interface SidecarDrawerProps {
   readonly auditVerdictFilter: string;
   readonly onChangeAuditEventTypeFilter: (val: string) => void;
   readonly onChangeAuditVerdictFilter: (val: string) => void;
-  readonly onQueryCompleted: (res: AgentQueryResponse) => void;
-  readonly onRollbackCompleted: (res: RollbackResponse) => void;
-  readonly onShadowModeChanged: () => void;
+  readonly onQueryCompleted: (res: AgentQueryResponse, sourcePersonaId: PersonaId) => void;
+  readonly onRollbackCompleted: (res: RollbackResponse, sourcePersonaId: PersonaId) => void;
+  readonly onShadowModeChanged: (sourcePersonaId: PersonaId) => void;
   readonly onRefreshHitl: () => void;
-  readonly onHitlResumed: (res: HitlResumeResponse) => void;
+  readonly onHitlResumed: (res: HitlResumeResponse, sourcePersonaId: PersonaId) => void;
   readonly onInspectDiff: (diff: Record<string, unknown>, label: string) => void;
   readonly onRefreshAudit: () => void;
 }
@@ -51,7 +52,7 @@ export function SidecarDrawer(props: SidecarDrawerProps) {
     return null;
   }
 
-  const pendingCount = props.approvals.filter((a) => a.status === "PENDING_HITL").length;
+  const pendingCount = (props.approvals ?? []).filter((a) => a.status === "PENDING_HITL").length;
 
   const tabs: ReadonlyArray<{
     readonly id: SidecarTab;
@@ -154,6 +155,7 @@ export function SidecarDrawer(props: SidecarDrawerProps) {
 
         {props.activeTab === "shadow" && (
           <ShadowDiffPanel
+            key={props.activePersona.id}
             activePersona={props.activePersona}
             tenantShadowMode={props.tenantShadowMode}
             shadowDiff={props.shadowDiff}
@@ -164,6 +166,7 @@ export function SidecarDrawer(props: SidecarDrawerProps) {
 
         {props.activeTab === "hitl" && (
           <HitlQueuePanel
+            key={props.activePersona.id}
             activePersona={props.activePersona}
             tenantShadowMode={props.tenantShadowMode}
             approvals={props.approvals}
@@ -178,6 +181,7 @@ export function SidecarDrawer(props: SidecarDrawerProps) {
 
         {props.activeTab === "audit" && (
           <AuditInspectorPanel
+            key={props.activePersona.id}
             activePersona={props.activePersona}
             auditData={props.auditData}
             loading={props.auditLoading}

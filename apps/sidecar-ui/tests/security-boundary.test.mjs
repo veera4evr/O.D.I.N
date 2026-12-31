@@ -7,6 +7,12 @@ import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { resolvePersonaPreset } from "../src/lib/personas.ts";
+import {
+  ScopedFetchManager,
+  selectSafePayload,
+  shouldCommitScopedResponse,
+} from "../src/lib/state-guard.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -180,6 +186,136 @@ test("Dev Identity Harness preset resolver fails closed on unknown or prototype-
   assert.ok(personasRaw.includes("tier_3_hq"));
   assert.ok(personasRaw.includes("canary_hq_east"));
   assert.ok(personasRaw.includes("new Map<PersonaId, PersonaPreset>"));
+
+  assert.equal(resolvePersonaPreset("tier_3_hq")?.principal.sub, "hq_admin_01");
+  assert.equal(resolvePersonaPreset("canary_hq_east")?.principal.tenant_id, "tenant_canary_02");
+  assert.equal(resolvePersonaPreset("unknown_persona"), null);
+  assert.equal(resolvePersonaPreset("__proto__"), null);
+  assert.equal(resolvePersonaPreset("constructor"), null);
+});
+
+test("Cross-Persona Race Guard: AbortController, monotonic sequence guard, and principal binding block out-of-order leaks", () => {
+  const manager = new ScopedFetchManager();
+
+  const tier1 = resolvePersonaPreset("tier_1_north");
+  const tier2North = resolvePersonaPreset("tier_2_north");
+  const tier2South = resolvePersonaPreset("tier_2_south");
+  const tier3Hq = resolvePersonaPreset("tier_3_hq");
+  const canary = resolvePersonaPreset("canary_hq_east");
+  assert.ok(tier1 && tier2North && tier2South && tier3Hq && canary);
+
+  // Rapid sequence: tier_1_north -> tier_2_north -> tier_2_south -> tier_3_hq -> canary_hq_east
+  const t1Ws = manager.startChannelFetch("workspace");
+  const t1Audit = manager.startChannelFetch("audit");
+  assert.equal(t1Ws.signal.aborted, false);
+
+  manager.beginScopeReset(["workspace", "hitl", "audit"]);
+  assert.equal(t1Ws.signal.aborted, true, "Switching away from tier_1_north must abort workspace fetch");
+  assert.equal(t1Audit.signal.aborted, true, "Switching away from tier_1_north must abort audit fetch");
+
+  const t2nWs = manager.startChannelFetch("workspace");
+  manager.beginScopeReset(["workspace", "hitl", "audit"]);
+  assert.equal(t2nWs.signal.aborted, true);
+
+  const t2sWs = manager.startChannelFetch("workspace");
+  manager.beginScopeReset(["workspace", "hitl", "audit"]);
+  assert.equal(t2sWs.signal.aborted, true);
+
+  const t3Ws = manager.startChannelFetch("workspace");
+  manager.beginScopeReset(["workspace", "hitl", "audit"]);
+  assert.equal(t3Ws.signal.aborted, true);
+
+  // Final active persona: canary_hq_east
+  const canaryWs = manager.startChannelFetch("workspace");
+  const canaryAudit = manager.startChannelFetch("audit");
+
+  const delayedTier1Payload = {
+    served_for_persona_id: "tier_1_north",
+    served_for_tenant_id: "tenant_retail_01",
+    inspect_branch_id: "branch_north",
+    inventory_skus: 3,
+  };
+  const freshCanaryPayload = {
+    served_for_persona_id: "canary_hq_east",
+    served_for_tenant_id: "tenant_canary_02",
+    inspect_branch_id: "branch_east",
+    inventory_skus: 2,
+  };
+
+  // Fresh Canary commits cleanly
+  assert.equal(
+    manager.canCommit({
+      channel: "workspace",
+      ticket: canaryWs,
+      expected: {
+        personaId: canary.id,
+        tenantId: canary.principal.tenant_id,
+        inspectBranchId: canary.defaultInspectBranch,
+      },
+      payload: freshCanaryPayload,
+      checkBranch: true,
+    }),
+    true,
+  );
+
+  // Delayed Tier 1 response resolving AFTER Canary MUST fail closed on sequence, abort signal, and principal binding
+  assert.equal(
+    manager.canCommit({
+      channel: "workspace",
+      ticket: t1Ws,
+      expected: {
+        personaId: canary.id,
+        tenantId: canary.principal.tenant_id,
+        inspectBranchId: canary.defaultInspectBranch,
+      },
+      payload: delayedTier1Payload,
+      checkBranch: true,
+    }),
+    false,
+  );
+
+  // Even without signal abort (e.g. forged latest ticket), principal/tenant mismatch MUST fail closed
+  assert.equal(
+    shouldCommitScopedResponse({
+      requestSeq: canaryAudit.seq,
+      latestSeq: canaryAudit.seq,
+      signalAborted: false,
+      expected: {
+        personaId: canary.id,
+        tenantId: canary.principal.tenant_id,
+      },
+      payload: {
+        served_for_persona_id: "tier_1_north",
+        served_for_tenant_id: "tenant_retail_01",
+      },
+    }),
+    false,
+  );
+
+  // Branch probe mismatch MUST fail closed for workspace channel
+  assert.equal(
+    shouldCommitScopedResponse({
+      requestSeq: canaryWs.seq,
+      latestSeq: canaryWs.seq,
+      signalAborted: false,
+      expected: {
+        personaId: tier3Hq.id,
+        tenantId: tier3Hq.principal.tenant_id,
+        inspectBranchId: "branch_south",
+      },
+      payload: {
+        served_for_persona_id: "tier_3_hq",
+        served_for_tenant_id: "tenant_retail_01",
+        inspect_branch_id: "branch_north",
+      },
+      checkBranch: true,
+    }),
+    false,
+  );
+
+  // Render-time guard refuses stale/mismatched cached payloads and admits only active persona payload
+  assert.equal(selectSafePayload(delayedTier1Payload, canary, "branch_east"), null);
+  assert.deepEqual(selectSafePayload(freshCanaryPayload, canary, "branch_east"), freshCanaryPayload);
 });
 
 test("Next.js BFF Route Handlers enforce no-store, x-odin-persona-id validation, and fail-closed proxy semantics", async () => {
@@ -191,6 +327,8 @@ test("Next.js BFF Route Handlers enforce no-store, x-odin-persona-id validation,
   const policyRequests = [];
   const mcpRequests = [];
   const agentRequests = [];
+  let inFlightMcpInvokes = 0;
+  let maxConcurrentMcpInvokes = 0;
 
   const mockPolicy = await startMockServer(async (req, res, body) => {
     policyRequests.push({ url: req.url, body });
@@ -200,6 +338,25 @@ test("Next.js BFF Route Handlers enforce no-store, x-odin-persona-id validation,
       return;
     }
     if (req.url === "/v1/evaluate") {
+      const tier = body?.principal?.tier;
+      const toolName = body?.tool_name;
+      if (tier === 1 && toolName === "erp.sales.summary") {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            decision: {
+              decision_id: "00000000-0000-4000-8000-000000000013",
+              verdict: "DENY",
+              reason_code: "DENY_TIER_INSUFFICIENT",
+              reason: "Tier 1 cannot read branch_confidential sales summaries.",
+              effective_scope: { shadow_mode: true },
+            },
+            obo_token: null,
+            audit_event_id: "00000000-0000-4000-8000-000000000014",
+          }),
+        );
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -245,12 +402,101 @@ test("Next.js BFF Route Handlers enforce no-store, x-odin-persona-id validation,
     res.end(JSON.stringify({ error: "NOT_FOUND" }));
   });
 
-  const mockMcp = await startMockServer(async (req, res) => {
+  const mockMcp = await startMockServer(async (req, res, body) => {
     mcpRequests.push({ url: req.url, auth: req.headers.authorization });
     if (req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, service: "mcp-erp", db_role: "odin_app" }));
       return;
+    }
+    if (req.url === "/v1/tools/manifest") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          tools: [
+            {
+              tool_name: "erp.inventory.lookup",
+              risk_class: 0,
+              min_tier: 1,
+              branch_scope: "single",
+              description: "Mock stock lookup",
+            },
+            {
+              tool_name: "erp.sales.summary",
+              risk_class: 0,
+              min_tier: 2,
+              branch_scope: "single",
+              description: "Mock sales lookup",
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v1/tools/invoke") {
+      assert.equal(req.headers.authorization, "Bearer mock.eddsa.jwt");
+      inFlightMcpInvokes += 1;
+      maxConcurrentMcpInvokes = Math.max(maxConcurrentMcpInvokes, inFlightMcpInvokes);
+      try {
+        // Inject realistic out-of-order latency: branch_north slow, branch_east fast
+        const delayMs =
+          body?.branch_id === "branch_north"
+            ? 240
+            : body?.branch_id === "branch_south"
+              ? 80
+              : 10;
+        await new Promise((r) => setTimeout(r, delayMs));
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (body?.tool_name === "erp.inventory.lookup") {
+          res.end(
+            JSON.stringify({
+              status: "EXECUTED",
+              verdict: "ALLOW",
+              reason_code: "ALLOWED",
+              audit_event_id: "00000000-0000-4000-8000-000000000050",
+              data: {
+                items: [
+                  {
+                    id: `item-${body.branch_id}`,
+                    tenant_id: body.tenant_id,
+                    branch_id: body.branch_id,
+                    sku: body.branch_id === "branch_east" ? "SKU-CANARY-01" : "SKU-NORTH-01",
+                    product_name: `Mock Product (${body.branch_id})`,
+                    category: "produce",
+                    quantity: body.branch_id === "branch_east" ? 42 : 120,
+                    reorder_point: 10,
+                    unit_price_cents: 499,
+                    classification: "operational",
+                    required_tier: 1,
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            status: "EXECUTED",
+            verdict: "ALLOW",
+            reason_code: "ALLOWED",
+            audit_event_id: "00000000-0000-4000-8000-000000000051",
+            data: {
+              tenant_id: body?.tenant_id ?? "tenant_retail_01",
+              branch_id: body?.branch_id ?? "branch_south",
+              total_gross_revenue_cents: body?.branch_id === "branch_east" ? "950000" : "1129000",
+              avg_gross_margin_bps: 3150,
+              total_transactions: 184,
+              daily_records: [],
+            },
+          }),
+        );
+        return;
+      } finally {
+        inFlightMcpInvokes -= 1;
+      }
     }
     if (req.url?.startsWith("/v1/audit/logs")) {
       assert.equal(req.headers.authorization, "Bearer mock.eddsa.jwt");
@@ -365,13 +611,102 @@ test("Next.js BFF Route Handlers enforce no-store, x-odin-persona-id validation,
     const noHeaderHitl = await fetch(`${uiBase}/api/odin/hitl/approvals`);
     assert.equal(noHeaderHitl.status, 400);
 
-    // 2. Valid header proxies cleanly with OBO Bearer and no-store
+    // 2. Valid header proxies cleanly with OBO Bearer, principal binding tags, and no-store
     const okAudit = await fetch(`${uiBase}/api/odin/audit/logs?limit=15`, {
       headers: { "x-odin-persona-id": "tier_3_hq" },
     });
     assert.equal(okAudit.status, 200);
     assert.ok(okAudit.headers.get("cache-control")?.includes("no-store"));
     assert.ok(mcpRequests.some((r) => r.url === "/v1/audit/logs?limit=15"));
+    const okAuditJson = await okAudit.json();
+    assert.equal(okAuditJson.served_for_persona_id, "tier_3_hq");
+    assert.equal(okAuditJson.served_for_tenant_id, "tenant_retail_01");
+
+    const okHitl = await fetch(`${uiBase}/api/odin/hitl/approvals?limit=10`, {
+      headers: { "x-odin-persona-id": "canary_hq_east" },
+    });
+    assert.equal(okHitl.status, 200);
+    assert.ok(okHitl.headers.get("cache-control")?.includes("no-store"));
+    const okHitlJson = await okHitl.json();
+    assert.equal(okHitlJson.served_for_persona_id, "canary_hq_east");
+    assert.equal(okHitlJson.served_for_tenant_id, "tenant_canary_02");
+
+    // 2b. Parallel workspace fetch executes inventory & sales concurrently and prevents slow tier_1 overwrite of fast canary
+    const tier2SouthWsRes = await fetch(`${uiBase}/api/odin/workspace`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ persona_id: "tier_2_south", inspect_branch_id: "branch_south" }),
+    });
+    assert.equal(tier2SouthWsRes.status, 200);
+    const tier2SouthWsJson = await tier2SouthWsRes.json();
+    assert.equal(tier2SouthWsJson.served_for_persona_id, "tier_2_south");
+    assert.equal(tier2SouthWsJson.served_for_tenant_id, "tenant_retail_01");
+    assert.ok(
+      maxConcurrentMcpInvokes >= 2,
+      `Expected parallel /api/odin/workspace MCP calls (>= 2 concurrent), observed ${maxConcurrentMcpInvokes}`,
+    );
+
+    const canaryPreset = resolvePersonaPreset("canary_hq_east");
+    assert.ok(canaryPreset);
+    const guard = new ScopedFetchManager();
+
+    // Launch slow tier_1_north response WITHOUT aborting HTTP transport, then switch to fast canary_hq_east
+    const delayedTicket = guard.startChannelFetch("workspace");
+    const slowTier1Promise = fetch(`${uiBase}/api/odin/workspace`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ persona_id: "tier_1_north", inspect_branch_id: "branch_north" }),
+    }).then((r) => r.json());
+
+    guard.beginScopeReset(["workspace"]);
+    const fastCanaryTicket = guard.startChannelFetch("workspace");
+    const fastCanaryJson = await fetch(`${uiBase}/api/odin/workspace`, {
+      method: "POST",
+      signal: fastCanaryTicket.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ persona_id: "canary_hq_east", inspect_branch_id: "branch_east" }),
+    }).then((r) => r.json());
+
+    assert.equal(fastCanaryJson.served_for_persona_id, "canary_hq_east");
+    assert.equal(fastCanaryJson.served_for_tenant_id, "tenant_canary_02");
+    assert.equal(
+      guard.canCommit({
+        channel: "workspace",
+        ticket: fastCanaryTicket,
+        expected: {
+          personaId: canaryPreset.id,
+          tenantId: canaryPreset.principal.tenant_id,
+          inspectBranchId: "branch_east",
+        },
+        payload: fastCanaryJson,
+        checkBranch: true,
+      }),
+      true,
+    );
+
+    const delayedTier1Json = await slowTier1Promise;
+    assert.equal(delayedTier1Json.served_for_persona_id, "tier_1_north");
+    assert.equal(delayedTier1Json.served_for_tenant_id, "tenant_retail_01");
+    assert.equal(
+      guard.canCommit({
+        channel: "workspace",
+        ticket: delayedTicket,
+        expected: {
+          personaId: canaryPreset.id,
+          tenantId: canaryPreset.principal.tenant_id,
+          inspectBranchId: "branch_east",
+        },
+        payload: delayedTier1Json,
+        checkBranch: true,
+      }),
+      false,
+      "Delayed tier_1_north HTTP workspace payload MUST NOT commit under canary_hq_east",
+    );
+    assert.equal(
+      selectSafePayload(delayedTier1Json, canaryPreset, "branch_east"),
+      null,
+      "Render guard must reject tier_1_north payload when active persona is canary_hq_east",
+    );
 
     // 3. Invalid Content-Type on POST rejected 415
     const badMedia = await fetch(`${uiBase}/api/odin/query`, {

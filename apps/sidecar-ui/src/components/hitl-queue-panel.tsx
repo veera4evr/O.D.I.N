@@ -1,20 +1,20 @@
 "use client";
 
 import { CheckCircle2, Clock, Eye, Lock, RefreshCw, ShieldAlert, UserCheck } from "lucide-react";
-import { useState } from "react";
-import type { HitlApprovalRow, HitlResumeResponse, PersonaPreset } from "@/lib/types";
+import { useEffect, useRef, useState } from "react";
+import type { HitlApprovalRow, HitlResumeResponse, PersonaId, PersonaPreset } from "@/lib/types";
 import { resolveQueryBadgeMeta, StatusBadge } from "./status-badge";
 
 interface HitlQueuePanelProps {
   readonly activePersona: PersonaPreset;
-  readonly tenantShadowMode: boolean;
-  readonly approvals: HitlApprovalRow[];
+  readonly tenantShadowMode: boolean | null;
+  readonly approvals: HitlApprovalRow[] | null;
   readonly loading: boolean;
   readonly statusFilter: string;
   readonly onChangeStatusFilter: (status: string) => void;
   readonly onRefresh: () => void;
   readonly onInspectDiff: (diff: Record<string, unknown>, label: string) => void;
-  readonly onHitlResumed: (res: HitlResumeResponse) => void;
+  readonly onHitlResumed: (res: HitlResumeResponse, sourcePersonaId: PersonaId) => void;
 }
 
 function makeHitlIdempotencyKey(): string {
@@ -41,8 +41,21 @@ export function HitlQueuePanel({
     readonly status: number;
     readonly body: HitlResumeResponse;
   } | null>(null);
+  const resumeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      resumeAbortRef.current?.abort();
+    };
+  }, []);
 
   const handleApproveAndExecute = async (row: HitlApprovalRow) => {
+    if (tenantShadowMode === null) return;
+    const submittedPersonaId = activePersona.id;
+    resumeAbortRef.current?.abort();
+    const controller = new AbortController();
+    resumeAbortRef.current = controller;
+
     setResumingId(row.approval_id);
     try {
       const reasonText =
@@ -51,9 +64,10 @@ export function HitlQueuePanel({
       const res = await fetch("/api/odin/hitl/resume", {
         method: "POST",
         cache: "no-store",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          persona_id: activePersona.id,
+          persona_id: submittedPersonaId,
           approval_id: row.approval_id,
           decision: "APPROVE",
           idempotency_key: makeHitlIdempotencyKey(),
@@ -62,10 +76,16 @@ export function HitlQueuePanel({
         }),
       });
       const json = (await res.json()) as HitlResumeResponse;
+      if (controller.signal.aborted) return;
       setLastOutcome({ status: res.status, body: json });
-      onHitlResumed(json);
+      onHitlResumed(json, submittedPersonaId);
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return;
+      throw err;
     } finally {
-      setResumingId(null);
+      if (!controller.signal.aborted) {
+        setResumingId(null);
+      }
     }
   };
 
@@ -75,7 +95,7 @@ export function HitlQueuePanel({
         <div className="flex items-center gap-2">
           <Clock className="h-4 w-4 text-violet-300" />
           <span className="font-mono text-xs font-semibold text-white">
-            Class 2 HITL Queue ({approvals.length})
+            Class 2 HITL Queue ({approvals === null ? "Syncing..." : approvals.length})
           </span>
         </div>
 
@@ -127,22 +147,37 @@ export function HitlQueuePanel({
         </div>
       )}
 
-      {activePersona.principal.tier === 1 && (
-        <div className="flex items-start gap-2.5 rounded-xl border border-white/10 bg-slate-950/60 p-3.5 text-xs text-slate-300">
-          <Lock className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
-          <div>
-            <div className="font-mono text-[11px] font-semibold text-white">
-              PostgreSQL RLS: 0 HITL rows visible to Tier 1
+      {approvals === null ? (
+        <div className="flex flex-col gap-2.5" data-testid="hitl-skeleton">
+          {[0, 1].map((idx) => (
+            <div key={idx} className="odin-glass-subtle animate-pulse rounded-xl p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="h-4 w-40 rounded bg-white/10" />
+                <div className="h-4 w-24 rounded bg-white/[0.08]" />
+              </div>
+              <div className="mt-2.5 h-3 w-full rounded bg-white/[0.06]" />
+              <div className="mt-2 h-3 w-2/3 rounded bg-white/[0.06]" />
             </div>
-            <p className="mt-0.5 text-[11px] text-slate-400">
-              <code className="text-slate-300">p_hitl_approvals_select</code> requires{" "}
-              <code>odin_ctx_tier() &gt;= 2</code>.
-            </p>
-          </div>
+          ))}
         </div>
-      )}
+      ) : (
+        <>
+          {activePersona.principal.tier === 1 && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-white/10 bg-slate-950/60 p-3.5 text-xs text-slate-300">
+              <Lock className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
+              <div>
+                <div className="font-mono text-[11px] font-semibold text-white">
+                  PostgreSQL RLS: 0 HITL rows visible to Tier 1
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  <code className="text-slate-300">p_hitl_approvals_select</code> requires{" "}
+                  <code>odin_ctx_tier() &gt;= 2</code>.
+                </p>
+              </div>
+            </div>
+          )}
 
-      {approvals.map((row) => {
+          {approvals.map((row) => {
         const sodPassed = activePersona.principal.sub !== row.requested_by_sub;
         const isPending = row.status === "PENDING_HITL";
         return (
@@ -239,7 +274,7 @@ export function HitlQueuePanel({
                   />
                   <button
                     type="button"
-                    disabled={resumingId === row.approval_id}
+                    disabled={resumingId === row.approval_id || tenantShadowMode === null}
                     onClick={() => void handleApproveAndExecute(row)}
                     data-testid={`approve-hitl-${row.approval_id}`}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/45 bg-emerald-500/20 px-3 py-1.5 text-[11px] font-semibold text-emerald-100 transition hover:bg-emerald-500/30 disabled:opacity-50"
@@ -247,9 +282,11 @@ export function HitlQueuePanel({
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     {resumingId === row.approval_id
                       ? "Executing..."
-                      : tenantShadowMode
-                        ? "Approve (Shadow Preview)"
-                        : "Approve & Execute"}
+                      : tenantShadowMode === null
+                        ? "Syncing shadow..."
+                        : tenantShadowMode
+                          ? "Approve (Shadow Preview)"
+                          : "Approve & Execute"}
                   </button>
                 </div>
               )}
@@ -258,10 +295,12 @@ export function HitlQueuePanel({
         );
       })}
 
-      {!loading && approvals.length === 0 && activePersona.principal.tier !== 1 && (
-        <div className="rounded-xl border border-dashed border-white/10 p-5 text-center text-xs text-slate-400">
-          No HITL records matching filter `{statusFilter}` in current tenant/branch scope.
-        </div>
+          {!loading && approvals.length === 0 && activePersona.principal.tier !== 1 && (
+            <div className="rounded-xl border border-dashed border-white/10 p-5 text-center text-xs text-slate-400">
+              No HITL records matching filter `{statusFilter}` in current tenant/branch scope.
+            </div>
+          )}
+        </>
       )}
     </div>
   );

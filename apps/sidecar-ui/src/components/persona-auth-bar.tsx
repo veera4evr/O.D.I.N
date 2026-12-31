@@ -84,12 +84,19 @@ export function PersonaAuthBar({
             {/* Tenant Shadow Mode Status Pill */}
             <div
               className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 font-mono text-[11px] font-semibold ${
-                tenantShadowMode === false
-                  ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
-                  : "border-cyan-400/40 bg-cyan-500/15 text-cyan-200"
+                tenantShadowMode === null
+                  ? "border-white/15 bg-white/5 text-slate-300"
+                  : tenantShadowMode === false
+                    ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                    : "border-cyan-400/40 bg-cyan-500/15 text-cyan-200"
               }`}
             >
-              {tenantShadowMode === false ? (
+              {tenantShadowMode === null ? (
+                <>
+                  <Eye className="h-3.5 w-3.5 animate-pulse text-slate-400" />
+                  <span>SYNCING SHADOW...</span>
+                </>
+              ) : tenantShadowMode === false ? (
                 <>
                   <ShieldOff className="h-3.5 w-3.5 text-emerald-300" />
                   <span>LIVE COMMIT MODE</span>

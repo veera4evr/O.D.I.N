@@ -52,7 +52,14 @@ export async function GET(request: Request): Promise<Response> {
     shadowMode: true,
   });
   if (!oboSession.ok || !oboSession.oboToken) {
-    return noStoreJson(oboSession.rawData, oboSession.status === 200 ? 403 : oboSession.status);
+    return noStoreJson(
+      {
+        ...oboSession.rawData,
+        served_for_persona_id: personaRes.personaId,
+        served_for_tenant_id: personaRes.principal.tenant_id,
+      },
+      oboSession.status === 200 ? 403 : oboSession.status,
+    );
   }
 
   const { mcpErpUrl } = getBackendServiceUrls();
@@ -64,5 +71,12 @@ export async function GET(request: Request): Promise<Response> {
     headers: { Authorization: `Bearer ${oboSession.oboToken}` },
   });
 
-  return noStoreJson(upstream.data, upstream.status);
+  return noStoreJson(
+    {
+      ...upstream.data,
+      served_for_persona_id: personaRes.personaId,
+      served_for_tenant_id: personaRes.principal.tenant_id,
+    },
+    upstream.status,
+  );
 }

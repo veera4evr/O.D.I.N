@@ -56,7 +56,7 @@ export function AuditInspectorPanel({
             </span>
           </div>
 
-          {integrity && (
+          {integrity ? (
             <StatusBadge
               label={
                 integrity.status === "VALID"
@@ -70,11 +70,13 @@ export function AuditInspectorPanel({
               tone={integrityBadgeTone}
               compact
             />
+          ) : (
+            <StatusBadge label="SYNCING..." tone="neutral" compact />
           )}
         </div>
 
         <p className="mt-2 text-[11px] text-slate-300">
-          {integrity?.reason ?? "Loading OBO-authenticated RLS audit ledger..."}
+          {integrity?.reason ?? "Verifying OBO-authenticated RLS audit ledger..."}
         </p>
 
         {integrity && integrity.head_seq_no !== null && (
@@ -144,7 +146,21 @@ export function AuditInspectorPanel({
 
       {/* Hash-Chained Log Entries */}
       <div className="flex flex-col gap-2" data-testid="audit-log-list">
-        {auditData?.logs.map((row) => {
+        {auditData === null ? (
+          <div className="flex flex-col gap-2" data-testid="audit-skeleton">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="odin-glass-subtle animate-pulse rounded-xl p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="h-4 w-36 rounded bg-white/10" />
+                  <div className="h-3.5 w-28 rounded bg-white/[0.08]" />
+                </div>
+                <div className="mt-2 h-3 w-full rounded bg-white/[0.06]" />
+                <div className="mt-2 h-6 w-full rounded-lg bg-slate-950/60" />
+              </div>
+            ))}
+          </div>
+        ) : (
+          auditData.logs.map((row) => {
           const expanded = expandedEventId === row.event_id;
           const verdictColor =
             row.verdict === "ALLOW"
@@ -226,9 +242,10 @@ export function AuditInspectorPanel({
               )}
             </div>
           );
-        })}
+        })
+        )}
 
-        {!loading && (!auditData || auditData.logs.length === 0) && (
+        {auditData !== null && !loading && auditData.logs.length === 0 && (
           <div className="rounded-xl border border-dashed border-white/10 p-5 text-center text-xs text-slate-400">
             {activePersona.principal.tier === 1
               ? "0 rows visible: PostgreSQL FORCE ROW LEVEL SECURITY denies Tier 1 audit_logs SELECT."

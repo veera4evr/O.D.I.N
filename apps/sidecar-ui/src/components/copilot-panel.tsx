@@ -14,10 +14,11 @@ import {
   VolumeX,
   Wrench,
 } from "lucide-react";
-import { useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { QUICK_TEST_PROMPTS } from "@/lib/personas";
 import type {
   AgentQueryResponse,
+  PersonaId,
   PersonaPreset,
   QuickPromptPreset,
   RollbackResponse,
@@ -77,10 +78,10 @@ function makeUiIdempotencyKey(prefix: string): string {
 
 interface CopilotPanelProps {
   readonly activePersona: PersonaPreset;
-  readonly tenantShadowMode: boolean;
+  readonly tenantShadowMode: boolean | null;
   readonly lastQueryResult: AgentQueryResponse | null;
-  readonly onQueryCompleted: (res: AgentQueryResponse) => void;
-  readonly onRollbackCompleted: (res: RollbackResponse) => void;
+  readonly onQueryCompleted: (res: AgentQueryResponse, sourcePersonaId: PersonaId) => void;
+  readonly onRollbackCompleted: (res: RollbackResponse, sourcePersonaId: PersonaId) => void;
   readonly onOpenShadowTab: () => void;
   readonly onOpenHitlTab: () => void;
 }
@@ -138,6 +139,19 @@ export function CopilotPanel({
   const [listening, setListening] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(false);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const queryAbortRef = useRef<AbortController | null>(null);
+  const rollbackAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      queryAbortRef.current?.abort();
+      rollbackAbortRef.current?.abort();
+      recognitionRef.current?.stop();
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   const speakText = (text: string) => {
     if (!ttsSupported || typeof window === "undefined") return;
@@ -192,6 +206,11 @@ export function CopilotPanel({
     if (!finalQuery) return;
     const finalBranch = (opts?.target_branch_id ?? targetBranch).trim();
     const finalShadow = opts?.shadow_mode ?? requestShadowMode;
+    const submittedPersonaId = activePersona.id;
+
+    queryAbortRef.current?.abort();
+    const controller = new AbortController();
+    queryAbortRef.current = controller;
 
     setSubmitting(true);
     setClientError(null);
@@ -201,23 +220,28 @@ export function CopilotPanel({
       const res = await fetch("/api/odin/query", {
         method: "POST",
         cache: "no-store",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          persona_id: activePersona.id,
+          persona_id: submittedPersonaId,
           query: finalQuery,
           shadow_mode: finalShadow,
           ...(finalBranch ? { target_branch_id: finalBranch } : {}),
         }),
       });
       const json = (await res.json()) as AgentQueryResponse;
-      onQueryCompleted(json);
+      if (controller.signal.aborted) return;
+      onQueryCompleted(json, submittedPersonaId);
       if (autoSpeak && json.answer) {
         speakText(json.answer);
       }
     } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return;
       setClientError(err instanceof Error ? err.message : "Failed to reach /api/odin/query");
     } finally {
-      setSubmitting(false);
+      if (!controller.signal.aborted) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -233,15 +257,21 @@ export function CopilotPanel({
   };
 
   const handleRollback = async (targetKey: string, branchId: string) => {
+    const submittedPersonaId = activePersona.id;
+    rollbackAbortRef.current?.abort();
+    const controller = new AbortController();
+    rollbackAbortRef.current = controller;
+
     setRollingBackKey(targetKey);
     setClientError(null);
     try {
       const res = await fetch("/api/odin/rollback", {
         method: "POST",
         cache: "no-store",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          persona_id: activePersona.id,
+          persona_id: submittedPersonaId,
           branch_id: branchId || activePersona.principal.branch_id,
           idempotency_key: makeUiIdempotencyKey("ui-rb"),
           target_idempotency_key: targetKey,
@@ -250,15 +280,19 @@ export function CopilotPanel({
         }),
       });
       const json = (await res.json()) as RollbackResponse;
+      if (controller.signal.aborted) return;
       setLastRollback(json);
       if (json.verdict === "ROLLED_BACK") {
         setRolledBackKeys((prev) => ({ ...prev, [targetKey]: json }));
       }
-      onRollbackCompleted(json);
+      onRollbackCompleted(json, submittedPersonaId);
     } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return;
       setClientError(err instanceof Error ? err.message : "Rollback failed");
     } finally {
-      setRollingBackKey(null);
+      if (!controller.signal.aborted) {
+        setRollingBackKey(null);
+      }
     }
   };
 
@@ -276,7 +310,7 @@ export function CopilotPanel({
             One-Click Demo &amp; Adversarial Probes
           </span>
           <span className="font-mono text-[10px] text-slate-400">
-            Tenant Shadow: {tenantShadowMode ? "ON" : "OFF"}
+            Tenant Shadow: {tenantShadowMode === null ? "SYNCING..." : tenantShadowMode ? "ON" : "OFF"}
           </span>
         </div>
         <div className="flex flex-wrap gap-1.5">

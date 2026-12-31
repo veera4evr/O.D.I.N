@@ -93,6 +93,8 @@ export interface ToolManifestItem {
 }
 
 export interface WorkspaceSnapshot {
+  readonly served_for_persona_id: string;
+  readonly served_for_tenant_id: string | null;
   readonly persona: PersonaPreset;
   readonly inspect_branch_id: string;
   readonly tenant_shadow_mode: boolean;
@@ -217,6 +219,8 @@ export interface HitlApprovalRow {
 }
 
 export interface HitlApprovalsResponse {
+  readonly served_for_persona_id: string;
+  readonly served_for_tenant_id: string | null;
   readonly tenant_id: string;
   readonly count: number;
   readonly approvals: HitlApprovalRow[];
@@ -273,6 +277,8 @@ export interface AuditChainIntegrity {
 }
 
 export interface AuditLogsResponse {
+  readonly served_for_persona_id: string;
+  readonly served_for_tenant_id: string | null;
   readonly tenant_id: string;
   readonly actor_tier: Tier;
   readonly branch_scope: string[];

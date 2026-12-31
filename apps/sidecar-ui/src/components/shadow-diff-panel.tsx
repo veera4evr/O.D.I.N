@@ -1,16 +1,16 @@
 "use client";
 
 import { Eye, Lock, ShieldAlert, ShieldCheck, ToggleLeft, ToggleRight } from "lucide-react";
-import { useState } from "react";
-import type { PersonaPreset, ShadowModeToggleResponse } from "@/lib/types";
+import { useEffect, useRef, useState } from "react";
+import type { PersonaId, PersonaPreset, ShadowModeToggleResponse } from "@/lib/types";
 import { StatusBadge } from "./status-badge";
 
 interface ShadowDiffPanelProps {
   readonly activePersona: PersonaPreset;
-  readonly tenantShadowMode: boolean;
+  readonly tenantShadowMode: boolean | null;
   readonly shadowDiff: Record<string, unknown> | null;
   readonly shadowSourceLabel: string | null;
-  readonly onShadowModeChanged: () => void;
+  readonly onShadowModeChanged: (sourcePersonaId: PersonaId) => void;
 }
 
 interface DiffFlatRow {
@@ -118,29 +118,49 @@ export function ShadowDiffPanel({
   const [toggling, setToggling] = useState(false);
   const [toggleResult, setToggleResult] = useState<ShadowModeToggleResponse | null>(null);
   const [toggleStatus, setToggleStatus] = useState<number | null>(null);
+  const toggleAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      toggleAbortRef.current?.abort();
+    };
+  }, []);
 
   const handleToggleShadowMode = async () => {
+    if (tenantShadowMode === null) return;
+    const submittedPersonaId = activePersona.id;
+    toggleAbortRef.current?.abort();
+    const controller = new AbortController();
+    toggleAbortRef.current = controller;
+
     setToggling(true);
     try {
       const nextShadow = !tenantShadowMode;
       const res = await fetch("/api/odin/shadow-mode", {
         method: "POST",
         cache: "no-store",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          persona_id: activePersona.id,
+          persona_id: submittedPersonaId,
           tenant_id: activePersona.principal.tenant_id,
           shadow_mode: nextShadow,
         }),
       });
       const json = (await res.json()) as ShadowModeToggleResponse;
+      if (controller.signal.aborted) return;
       setToggleStatus(res.status);
       setToggleResult(json);
       if (res.ok) {
-        onShadowModeChanged();
+        onShadowModeChanged(submittedPersonaId);
       }
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return;
+      throw err;
     } finally {
-      setToggling(false);
+      if (!controller.signal.aborted) {
+        setToggling(false);
+      }
     }
   };
 
@@ -169,16 +189,23 @@ export function ShadowDiffPanel({
 
           <button
             type="button"
-            disabled={toggling}
+            disabled={toggling || tenantShadowMode === null}
             onClick={() => void handleToggleShadowMode()}
             data-testid="shadow-mode-toggle-btn"
             className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition disabled:opacity-50 ${
-              tenantShadowMode
-                ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25"
-                : "border-cyan-400/45 bg-cyan-500/15 text-cyan-100 hover:bg-cyan-500/25"
+              tenantShadowMode === null
+                ? "border-white/15 bg-white/5 text-slate-300"
+                : tenantShadowMode
+                  ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25"
+                  : "border-cyan-400/45 bg-cyan-500/15 text-cyan-100 hover:bg-cyan-500/25"
             }`}
           >
-            {tenantShadowMode ? (
+            {tenantShadowMode === null ? (
+              <>
+                <Eye className="h-4 w-4 animate-pulse text-slate-400" />
+                Syncing shadow state...
+              </>
+            ) : tenantShadowMode ? (
               <>
                 <ToggleLeft className="h-4 w-4 text-cyan-300" />
                 {toggling ? "Switching..." : "Switch to LIVE COMMIT"}
@@ -195,15 +222,19 @@ export function ShadowDiffPanel({
         {/* Live Status Banner */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-slate-950/65 px-3 py-2">
           <div className="flex items-center gap-2">
-            {tenantShadowMode ? (
+            {tenantShadowMode === null ? (
+              <Eye className="h-4 w-4 animate-pulse text-slate-400" />
+            ) : tenantShadowMode ? (
               <Eye className="h-4 w-4 text-cyan-300" />
             ) : (
               <ShieldCheck className="h-4 w-4 text-emerald-300" />
             )}
             <span className="font-mono text-[11px] font-semibold text-white">
-              {tenantShadowMode
-                ? "SIMULATED — ZERO LIVE MUTATION (SAVEPOINT LOCK ACTIVE)"
-                : "LIVE MUTATION PERMITTED FOR AUTHORIZED TIERS"}
+              {tenantShadowMode === null
+                ? "SYNCING TENANT SHADOW LOCK STATE..."
+                : tenantShadowMode
+                  ? "SIMULATED — ZERO LIVE MUTATION (SAVEPOINT LOCK ACTIVE)"
+                  : "LIVE MUTATION PERMITTED FOR AUTHORIZED TIERS"}
             </span>
           </div>
           <span className="font-mono text-[10px] text-slate-400">
