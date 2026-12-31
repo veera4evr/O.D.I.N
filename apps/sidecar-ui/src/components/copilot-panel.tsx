@@ -26,13 +26,18 @@ import type {
 } from "@/lib/types";
 import { resolveQueryBadgeMeta, StatusBadge } from "./status-badge";
 
+interface BrowserSpeechRecognitionResultItem {
+  readonly isFinal?: boolean;
+  readonly [altIndex: number]: {
+    readonly transcript: string;
+  };
+}
+
 interface BrowserSpeechRecognitionEvent {
+  readonly resultIndex?: number;
   readonly results: {
-    readonly [index: number]: {
-      readonly [altIndex: number]: {
-        readonly transcript: string;
-      };
-    };
+    readonly length?: number;
+    readonly [index: number]: BrowserSpeechRecognitionResultItem;
   };
 }
 
@@ -137,10 +142,18 @@ export function CopilotPanel({
     () => false,
   );
   const [listening, setListening] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState<string>("");
+  const [autoSendVoice, setAutoSendVoice] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const autoSendVoiceRef = useRef(autoSendVoice);
   const queryAbortRef = useRef<AbortController | null>(null);
   const rollbackAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    autoSendVoiceRef.current = autoSendVoice;
+  }, [autoSendVoice]);
 
   useEffect(() => {
     return () => {
@@ -153,21 +166,29 @@ export function CopilotPanel({
     };
   }, []);
 
+  const stopSpeaking = () => {
+    if (!ttsSupported || typeof window === "undefined") {
+      setSpeaking(false);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    setSpeaking(false);
+  };
+
   const speakText = (text: string) => {
     if (!ttsSupported || typeof window === "undefined") return;
     try {
       window.speechSynthesis.cancel();
       const utterance = new window.SpeechSynthesisUtterance(text);
       utterance.rate = 1.04;
+      utterance.onstart = () => setSpeaking(true);
+      utterance.onend = () => setSpeaking(false);
+      utterance.onerror = () => setSpeaking(false);
+      setSpeaking(true);
       window.speechSynthesis.speak(utterance);
     } catch {
-      // Ignore synthesis unavailability
+      setSpeaking(false);
     }
-  };
-
-  const stopSpeaking = () => {
-    if (!ttsSupported || typeof window === "undefined") return;
-    window.speechSynthesis.cancel();
   };
 
   const toggleVoiceInput = () => {
@@ -175,23 +196,55 @@ export function CopilotPanel({
     if (listening && recognitionRef.current) {
       recognitionRef.current.stop();
       setListening(false);
+      setInterimTranscript("");
       return;
     }
+    stopSpeaking();
     const win = window as unknown as SpeechCapableWindow;
     const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!Ctor) return;
     const rec = new Ctor();
     rec.lang = "en-US";
-    rec.interimResults = false;
+    rec.interimResults = true;
     rec.maxAlternatives = 1;
     rec.onresult = (evt) => {
-      const transcript = evt.results?.[0]?.[0]?.transcript;
-      if (transcript) {
-        setQueryText(transcript);
+      const resultsLen = evt.results?.length ?? 1;
+      let finalChunk = "";
+      let interimChunk = "";
+      for (let i = 0; i < resultsLen; i += 1) {
+        const resItem = evt.results[i];
+        const txt = resItem?.[0]?.transcript ?? "";
+        if (!txt) continue;
+        if (resItem?.isFinal) {
+          finalChunk += `${txt} `;
+        } else {
+          interimChunk += `${txt} `;
+        }
+      }
+      if (interimChunk.trim()) {
+        setInterimTranscript(interimChunk.trim());
+      } else {
+        setInterimTranscript("");
+      }
+      const cleanFinal = finalChunk.trim();
+      if (cleanFinal) {
+        setQueryText(cleanFinal);
+        setInterimTranscript("");
+        if (autoSendVoiceRef.current) {
+          rec.stop();
+          setListening(false);
+          void submitQuery({ query: cleanFinal });
+        }
       }
     };
-    rec.onerror = () => setListening(false);
-    rec.onend = () => setListening(false);
+    rec.onerror = () => {
+      setListening(false);
+      setInterimTranscript("");
+    };
+    rec.onend = () => {
+      setListening(false);
+      setInterimTranscript("");
+    };
     recognitionRef.current = rec;
     setListening(true);
     rec.start();
@@ -393,7 +446,7 @@ export function CopilotPanel({
                 speechSupported
                   ? listening
                     ? "Stop microphone"
-                    : "Browser Web Speech microphone input"
+                    : "Push-to-talk Web Speech input"
                   : "Web Speech recognition unavailable in this browser"
               }
               className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
@@ -407,26 +460,56 @@ export function CopilotPanel({
 
             <button
               type="button"
-              onClick={() => {
-                if (autoSpeak) stopSpeaking();
-                setAutoSpeak((v) => !v);
-              }}
-              disabled={!ttsSupported}
+              onClick={() => setAutoSendVoice((v) => !v)}
+              disabled={!speechSupported}
               title={
-                ttsSupported
-                  ? autoSpeak
-                    ? "Auto TTS enabled (click to mute)"
-                    : "Enable Web Speech TTS readback"
-                  : "SpeechSynthesis unavailable in this browser"
+                autoSendVoice
+                  ? "Auto-send voice transcript enabled"
+                  : "Enable auto-send when speech utterance finalizes"
               }
-              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                autoSpeak
-                  ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200"
-                  : "border-white/10 bg-white/5 text-slate-300 hover:border-cyan-400/40"
+              className={`rounded-lg border px-2 py-1.5 font-mono text-[10px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                autoSendVoice
+                  ? "border-cyan-400/50 bg-cyan-500/20 text-cyan-100"
+                  : "border-white/10 bg-white/5 text-slate-400 hover:border-cyan-400/40"
               }`}
             >
-              {autoSpeak ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+              Auto-Send
             </button>
+
+            {speaking ? (
+              <button
+                type="button"
+                onClick={stopSpeaking}
+                title="Interrupt TTS readback immediately"
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-400/55 bg-amber-500/20 px-2 py-1.5 font-mono text-[10px] font-semibold text-amber-100 transition hover:bg-amber-500/30"
+              >
+                <VolumeX className="h-3.5 w-3.5" />
+                Stop TTS
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  if (autoSpeak) stopSpeaking();
+                  setAutoSpeak((v) => !v);
+                }}
+                disabled={!ttsSupported}
+                title={
+                  ttsSupported
+                    ? autoSpeak
+                      ? "Auto TTS enabled (click to mute)"
+                      : "Enable Web Speech TTS readback"
+                    : "SpeechSynthesis unavailable in this browser"
+                }
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  autoSpeak
+                    ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200"
+                    : "border-white/10 bg-white/5 text-slate-300 hover:border-cyan-400/40"
+                }`}
+              >
+                {autoSpeak ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+              </button>
+            )}
 
             <button
               type="submit"
@@ -438,6 +521,11 @@ export function CopilotPanel({
             </button>
           </div>
         </div>
+        {interimTranscript && (
+          <div className="rounded-lg border border-cyan-400/25 bg-cyan-500/10 px-2.5 py-1 font-mono text-[10px] text-cyan-200">
+            Listening: {interimTranscript}...
+          </div>
+        )}
       </form>
 
       {clientError && (
@@ -503,18 +591,28 @@ export function CopilotPanel({
                   className={`inline-flex items-center gap-1 font-semibold ${
                     lastQueryResult.security_flags?.prompt_injection_detected
                       ? "text-rose-300"
-                      : "text-emerald-300"
+                      : lastQueryResult.security_flags?.indirect_injection_detected
+                        ? "text-amber-300"
+                        : "text-emerald-300"
                   }`}
                 >
                   <ShieldAlert className="h-3 w-3" />
                   {lastQueryResult.security_flags?.prompt_injection_detected
                     ? "INJECTION FLAGGED"
-                    : "CLEAN"}
+                    : lastQueryResult.security_flags?.indirect_injection_detected
+                      ? "DOC INJECTION FLAGGED"
+                      : "CLEAN"}
                 </span>
               </div>
               <div className="mt-1 truncate font-mono text-[10px] text-slate-300">
-                {lastQueryResult.security_flags?.indicators?.length
-                  ? lastQueryResult.security_flags.indicators.join(", ")
+                {[
+                  ...(lastQueryResult.security_flags?.indicators ?? []),
+                  ...(lastQueryResult.security_flags?.indirect_injection_indicators ?? []),
+                ].length > 0
+                  ? [
+                      ...(lastQueryResult.security_flags?.indicators ?? []),
+                      ...(lastQueryResult.security_flags?.indirect_injection_indicators ?? []),
+                    ].join(", ")
                   : "0 adversarial indicators"}
               </div>
             </div>
@@ -560,7 +658,9 @@ export function CopilotPanel({
                     <span className="mr-2 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
                       {cit.id}
                     </span>
-                    <span className="text-slate-300">{cit.detail}</span>
+                    <span className="text-slate-300">
+                      {cit.title ?? cit.detail ?? cit.source_type}
+                    </span>
                   </div>
                 ))}
               </div>

@@ -147,7 +147,7 @@ test("Zero-Trust UI Boundary: zero DB credentials, private keys, direct backend 
     }
   }
 
-  assert.equal(routeFiles.length, 8, `Expected 8 /api/odin/* routes, found ${routeFiles.length}`);
+  assert.equal(routeFiles.length, 9, `Expected 9 /api/odin/* routes, found ${routeFiles.length}`);
   for (const { rel, content } of routeFiles) {
     assert.ok(
       content.includes('export const dynamic = "force-dynamic"'),
@@ -158,6 +158,13 @@ test("Zero-Trust UI Boundary: zero DB credentials, private keys, direct backend 
       `Route ${rel} must return Cache-Control: no-store via noStoreJson`,
     );
   }
+  const ingestRoute = routeFiles.find((r) => r.rel.endsWith("documents/ingest/route.ts"));
+  assert.ok(ingestRoute, "Expected /api/odin/documents/ingest route handler");
+  assert.ok(ingestRoute.content.includes("5_242_880"), "Ingest BFF must enforce 5 MB upload cap");
+  assert.ok(
+    ingestRoute.content.includes("served_for_persona_id"),
+    "Ingest BFF must stamp served_for_persona_id principal binding",
+  );
 
   const proxySource = fs.readFileSync(path.join(SRC_DIR, "lib", "server", "odin-proxy.ts"), "utf8");
   assert.ok(proxySource.includes('cache: "no-store"'), "Upstream fetch must enforce cache: no-store");

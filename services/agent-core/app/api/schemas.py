@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from app.contracts.models import (
+    DataClassificationLiteral,
     IdempotencyKey,
     PolicyPrincipal,
     StrictContractModel,
@@ -19,6 +20,8 @@ class SecurityFlags(StrictContractModel):
     prompt_injection_detected: bool
     indicators: list[str] = Field(default_factory=list)
     masked_tools: list[str] = Field(default_factory=list)
+    indirect_injection_detected: bool = False
+    indirect_injection_indicators: list[str] = Field(default_factory=list)
 
 
 class ToolExecutionSummary(StrictContractModel):
@@ -115,6 +118,40 @@ class RollbackResponse(StrictContractModel):
     audit_event_ids: list[str] = Field(default_factory=list)
 
 
+class DocumentsIngestChunkPreview(StrictContractModel):
+    chunk_index: int
+    doc_code: str
+    title: str
+    content_preview: str
+    injection_flagged: bool
+    injection_indicators: list[str] = Field(default_factory=list)
+
+
+class DocumentsIngestResponse(StrictContractModel):
+    request_id: UUID
+    status: Literal["EXECUTED", "REPLAYED", "SHADOW_PREVIEW", "DENIED", "ERROR"]
+    verdict: Literal["ALLOW", "DENY", "SHADOW", "ERROR"]
+    reason_code: str
+    simulated: bool
+    source_filename: str | None = None
+    file_type: Literal["pdf", "csv", "xlsx", "txt", "md"] | None = None
+    doc_code_prefix: str | None = None
+    branch_id: str | None = None
+    required_tier: int | None = None
+    classification: DataClassificationLiteral | None = None
+    chunk_count: int = 0
+    batch_count: int = 0
+    idempotency_keys: list[str] = Field(default_factory=list)
+    inserted_doc_codes: list[str] = Field(default_factory=list)
+    sample_chunks: list[DocumentsIngestChunkPreview] = Field(default_factory=list)
+    indirect_injection_detected: bool = False
+    injection_indicators: list[str] = Field(default_factory=list)
+    rollback_applied: bool = False
+    shadow_diff: dict[str, Any] | None = None
+    answer: str
+    audit_event_ids: list[str] = Field(default_factory=list)
+
+
 class HealthResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -122,5 +159,10 @@ class HealthResponse(BaseModel):
     service: str
     key_id: str
     llm_provider: str
+    planner_model: str
+    verifier_model: str
+    embedding_provider: str
+    embedding_model: str
+    circuit_breaker_state: str
     circuit_breaker: dict[str, Any]
     dependencies: dict[str, Any]

@@ -9,6 +9,8 @@ import type { PoolClient } from "pg";
 import { authorizeOboScope, OboAuthError, resolveSafeAuditBranch } from "../auth/obo-verifier.js";
 import {
   simulateAdjustStockShadow,
+  simulateDocsIngestShadow,
+  simulateDocsRollbackShadow,
   simulatePricingOverrideShadow,
   simulateRollbackAdjustmentShadow,
   simulateTransferInterbranchShadow,
@@ -25,6 +27,8 @@ import {
 import { AuditPersistenceError, type RlsPostgresStore, type RlsSessionContext } from "../store/rls-db.js";
 import {
   handleAdjustStockLive,
+  handleDocsIngestLive,
+  handleDocsIngestRollbackLive,
   handleDocsSearch,
   handleInventoryLookup,
   handlePricingOverrideLive,
@@ -35,6 +39,9 @@ import {
 import {
   validateToolArguments,
   type AdjustStockArgs,
+  type DocsIngestArgs,
+  type DocsIngestRollbackArgs,
+  type DocsIngestUploadArgs,
   type DocsSearchArgs,
   type InventoryLookupArgs,
   type PricingOverrideArgs,
@@ -460,18 +467,36 @@ export async function executeRiskGatedTool(
         });
 
         if (effectiveShadowMode) {
-          const shadowDiff =
-            toolName === "erp.inventory.adjust_stock"
-              ? await simulateAdjustStockShadow(deps.store, client, {
-                  tenantId: claims.tenant_id,
-                  branchId: invocation.branch_id,
-                  args: argsCheck.value as AdjustStockArgs,
-                })
-              : await simulateRollbackAdjustmentShadow(deps.store, client, {
-                  tenantId: claims.tenant_id,
-                  branchId: invocation.branch_id,
-                  args: argsCheck.value as RollbackAdjustmentArgs,
-                });
+          let shadowDiff;
+          if (toolName === "erp.inventory.adjust_stock") {
+            shadowDiff = await simulateAdjustStockShadow(deps.store, client, {
+              tenantId: claims.tenant_id,
+              branchId: invocation.branch_id,
+              args: argsCheck.value as AdjustStockArgs,
+            });
+          } else if (toolName === "erp.docs.ingest") {
+            const ingestArgs = argsCheck.value as DocsIngestArgs;
+            shadowDiff =
+              ingestArgs.action === "rollback"
+                ? await simulateDocsRollbackShadow(deps.store, client, {
+                    tenantId: claims.tenant_id,
+                    branchId: invocation.branch_id,
+                    actorTier: claims.tier as 2 | 3,
+                    args: ingestArgs as DocsIngestRollbackArgs,
+                  })
+                : await simulateDocsIngestShadow(deps.store, client, {
+                    tenantId: claims.tenant_id,
+                    branchId: invocation.branch_id,
+                    actorTier: claims.tier as 2 | 3,
+                    args: ingestArgs as DocsIngestUploadArgs,
+                  });
+          } else {
+            shadowDiff = await simulateRollbackAdjustmentShadow(deps.store, client, {
+              tenantId: claims.tenant_id,
+              branchId: invocation.branch_id,
+              args: argsCheck.value as RollbackAdjustmentArgs,
+            });
+          }
 
           const auditReceipt = await deps.store.insertAuditInTx(client, {
             tenantId: claims.tenant_id,
@@ -529,13 +554,17 @@ export async function executeRiskGatedTool(
             });
           }
 
+          const isRollbackAction =
+            toolName === "erp.inventory.rollback_adjustment" ||
+            (toolName === "erp.docs.ingest" &&
+              (argsCheck.value as DocsIngestArgs).action === "rollback");
           const replayAudit = await deps.store.insertAuditInTx(client, {
             tenantId: claims.tenant_id,
             branchId: auditBranchId,
             actorSub: claims.sub,
             actorTier: claims.tier,
-            eventType: toolName === "erp.inventory.rollback_adjustment" ? "CLASS1_ROLLBACK" : "TOOL_EXECUTION",
-            verdict: toolName === "erp.inventory.rollback_adjustment" ? "ROLLED_BACK" : "ALLOW",
+            eventType: isRollbackAction ? "CLASS1_ROLLBACK" : "TOOL_EXECUTION",
+            verdict: isRollbackAction ? "ROLLED_BACK" : "ALLOW",
             toolName,
             riskClass: 1,
             policyDecisionId: null,
@@ -570,6 +599,89 @@ export async function executeRiskGatedTool(
         }
 
         const actorTier2Or3 = claims.tier as 2 | 3;
+        if (toolName === "erp.docs.ingest") {
+          const ingestArgs = argsCheck.value as DocsIngestArgs;
+          if (ingestArgs.action === "rollback") {
+            const rbOutcome = await handleDocsIngestRollbackLive(client, {
+              tenantId: claims.tenant_id,
+              branchId: invocation.branch_id,
+              actorTier: actorTier2Or3,
+              idempotencyKey,
+              requestHash,
+              args: ingestArgs as DocsIngestRollbackArgs,
+            });
+            const rbAudit = await deps.store.insertAuditInTx(client, {
+              tenantId: claims.tenant_id,
+              branchId: auditBranchId,
+              actorSub: claims.sub,
+              actorTier: claims.tier,
+              eventType: "CLASS1_ROLLBACK",
+              verdict: "ROLLED_BACK",
+              toolName,
+              riskClass: 1,
+              policyDecisionId: null,
+              oboTokenJti: claims.jti,
+              hitlApprovalId: null,
+              payload: {
+                invocation_id: invocation.invocation_id,
+                idempotency_key: idempotencyKey,
+                request_hash: requestHash,
+                pre_image: rbOutcome.preImage,
+                post_image: rbOutcome.postImage,
+              },
+            });
+            return {
+              statusCode: 200,
+              status: "EXECUTED",
+              tool_name: toolName,
+              risk_class: 1,
+              simulated: false,
+              audit_event_id: rbAudit.eventId,
+              hitl_approval_id: null,
+              data: rbOutcome.result,
+            };
+          }
+
+          const ingestOutcome = await handleDocsIngestLive(client, {
+            tenantId: claims.tenant_id,
+            branchId: invocation.branch_id,
+            actorTier: actorTier2Or3,
+            idempotencyKey,
+            requestHash,
+            args: ingestArgs as DocsIngestUploadArgs,
+          });
+          const auditReceipt = await deps.store.insertAuditInTx(client, {
+            tenantId: claims.tenant_id,
+            branchId: auditBranchId,
+            actorSub: claims.sub,
+            actorTier: claims.tier,
+            eventType: "TOOL_EXECUTION",
+            verdict: "ALLOW",
+            toolName,
+            riskClass: 1,
+            policyDecisionId: null,
+            oboTokenJti: claims.jti,
+            hitlApprovalId: null,
+            payload: {
+              invocation_id: invocation.invocation_id,
+              idempotency_key: idempotencyKey,
+              request_hash: requestHash,
+              pre_image: ingestOutcome.preImage,
+              post_image: ingestOutcome.postImage,
+            },
+          });
+          return {
+            statusCode: 200,
+            status: "EXECUTED",
+            tool_name: toolName,
+            risk_class: 1,
+            simulated: false,
+            audit_event_id: auditReceipt.eventId,
+            hitl_approval_id: null,
+            data: ingestOutcome.result,
+          };
+        }
+
         if (toolName === "erp.inventory.adjust_stock") {
           const outcome = await handleAdjustStockLive(client, {
             tenantId: claims.tenant_id,

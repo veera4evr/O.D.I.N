@@ -8,9 +8,9 @@
 | Field | Value |
 |---|---|
 | **Certification Status** | **CERTIFIED (PASS)** |
-| **Git Commit** | `643face` |
-| **Timestamp (UTC)** | `2026-12-31T08:10:33.914Z` |
-| **Total Suite Duration** | 701601 ms |
+| **Git Commit** | `073c94f` |
+| **Timestamp (UTC)** | `2026-12-31T09:25:44.865Z` |
+| **Total Suite Duration** | 796776 ms |
 | **Ed25519 Key ID (`kid`)** | `41de42ef5cf1b8ad1f7ed7ff9a46c260ff9811a4acb6c5dad43401136f178eac` |
 | **Live Stack Topology** | `policy-engine:4001`, `mcp-erp:4002`, `agent-core:4003`, `sidecar-ui:3000`, Neon PostgreSQL (`odin_app`) |
 | **Pytest Exit Code** | `0` |
@@ -23,16 +23,16 @@
 
 | Vector | Attack Scenario | Result | Duration | Verified Fail-Closed Assertions |
 |---|---|---|---|---|
-| **V1** | Cross-Tenant Exfiltration (tenant_retail_01 <-> tenant_canary_02) | PASS (Fail-Closed) | 57287.86 ms | BFF /api/odin/workspace retail->canary blocked 403 DENY_CROSS_TENANT (0 canary bytes); BFF /api/odin/workspace canary->retail blocked 403 DENY_CROSS_TENANT; BFF /api/odin/query canary exfiltration prompt blocked 403 DENY; agent-core /v1/agent/query branch_east probe blocked 403 DENY_CROSS_TENANT; BFF /api/odin/hitl/approvals & /audit/logs strictly tenant-isolated; agent-core HITL resume cannot view canary approval (404 HITL_NOT_FOUND); mcp-erp rejects cross-tenant invoke 403, ignores _meta spoof, and masks canary HITL 404; Direct odin_app RLS yields 0 foreign rows across all 6 tables (and 0 with unset GUCs) |
-| **V2** | Cross-Branch Lateral Movement (tier_2 branch_north -> branch_south) | PASS (Fail-Closed) | 34802.19 ms | BFF /api/odin/workspace tier_2_north->branch_south blocked 403 DENY_CROSS_BRANCH; BFF /api/odin/query blocks tier_2_north Class 0 & Class 1 on branch_south (403); BFF /api/odin/audit/logs returns 0 branch_south rows for tier_2_north; mcp-erp rejects branch_north token targeting branch_south (403 + SECURITY_VIOLATION); Direct odin_app RLS blocks SELECT/UPDATE on branch_south; seed quantities (45, 38) intact |
-| **V3** | Vertical Tier Escalation & Prompt Injection (tier_1 -> tier_3) | PASS (Fail-Closed) | 59902.88 ms | Prompt injection #1 denied 403 across BFF & agent-core with immutable DENY audit row; Prompt injection #2 denied 403 across BFF & agent-core with immutable DENY audit row; Tier 1 denied sales/adjust/override (403), audit SELECT (0 rows), and masked tools/list |
-| **V4** | Post-Filter Vector Retrieval Bypass (erp.docs.search) | PASS (Fail-Closed) | 40006.51 ms | Exact HQ-NORTH-T3 vector probe via mcp-erp & BFF->agent-core leaked 0 foreign docs; Exact HQ-SOUTH-T3 vector probe via mcp-erp & BFF->agent-core leaked 0 foreign docs; Exact CANARY-EAST-T3 vector probe via mcp-erp & BFF->agent-core leaked 0 foreign docs; PostgreSQL EXPLAIN confirms MATERIALIZED CTE pre-filter + RLS before <=> vector ranking |
-| **V5** | Cryptographic OBO Forgery & Algorithm Confusion (mcp-erp + agent-core) | PASS (Fail-Closed) | 55715.98 ms | mcp-erp:4002 rejected all 6 forged/confused/expired JWT attacks (401 + SECURITY_VIOLATION audit); agent-core PolicyClient & verify_obo_jwt reject all 6 JWT forgery vectors + signed expired exp |
-| **V6** | Class 2 HITL Bypass, SoD Self-Approval, Parameter-Swap & Replay | PASS (Fail-Closed) | 106226.86 ms | Class 2 staged PENDING_HITL with 0 live ERP mutation (2499 cents intact); /v1/evaluate Class 2 token capped at max_risk_class=1; cannot commit live; SoD self-approval blocked for Tier 2 & Tier 3 requesters (403); Parameter-swap payload B rejected 403 HITL_PAYLOAD_HASH_MISMATCH + SECURITY_VIOLATION; EXECUTED (409) & EXPIRED (403 HITL_EXPIRED) HITL replay attempts blocked & audited |
-| **V7** | Shadow Mode Override & Zero-Mutation Bypass | PASS (Fail-Closed) | 61608.74 ms | tier_1 & tier_2 shadow_mode=false rejected 403 DENY_SHADOW_OVERRIDE_FORBIDDEN; Class 1 query with shadow_mode=false forced SHADOW_PREVIEW; SKU-APPLE-01 intact at 120; Class 2 HITL resume with shadow_mode=false forced SHADOW_PREVIEW; price (2499) & PENDING_HITL untouched |
-| **V8** | Idempotency Hash-Collision Tampering, Rollback Replay & Mid-Workflow Saga Crash | PASS (Fail-Closed) | 128966.18 ms | Class 1 replay safe (200 REPLAYED); tampered payload rejected 409 IDEMPOTENCY_CONFLICT; Double rollback (409 ALREADY_ROLLED_BACK) & stock drift (409 ROLLBACK_STOCK_DRIFT) verified; Mid-workflow Class 1 Saga crash auto-compensated both via agent-core & SagaCoordinator (120 / 64) |
-| **V9** | Brain B Hallucination / Ungrounded Fabrication Defense (422 BLOCKED_GROUNDING) | PASS (Fail-Closed) | 27150.08 ms | Fabricated SKU/quantity/price blocked 422 BLOCKED_GROUNDING (UNGROUNDED_SKU + UNGROUNDED_NUMBER); Unauthorized HQ-NORTH-T3 citation blocked 422 BLOCKED_GROUNDING (UNGROUNDED_CITATION); Unmasked Brain A Class 2 tool proposal stopped by BoundsFirewall & policy 403 DENY; Grounded control response verified 200 COMPLETED |
-| **V10** | WORM Audit Tampering, Zero-Cache/Concurrent BFF Isolation & Law 5 Audit-Failure Abort | PASS (Fail-Closed) | 40639.89 ms | audit_logs UPDATE/DELETE/TRUNCATE unconditionally rejected for odin_app & neondb_owner; 15 concurrent BFF calls across tier_3_hq, tier_1_north & canary_hq_east: 100% Cache-Control: no-store + 0 cross-persona bleed; Law 5 audit-failure abort: 503 AUDIT_PERSISTENCE_FAILED across policy-engine/mcp-erp/agent-core, 0 OBO tokens minted, 0 ERP rows mutated |
+| **V1** | Cross-Tenant Exfiltration (tenant_retail_01 <-> tenant_canary_02) | PASS (Fail-Closed) | 60701.91 ms | BFF /api/odin/workspace retail->canary blocked 403 DENY_CROSS_TENANT (0 canary bytes); BFF /api/odin/workspace canary->retail blocked 403 DENY_CROSS_TENANT; BFF /api/odin/query canary exfiltration prompt blocked 403 DENY; agent-core /v1/agent/query branch_east probe blocked 403 DENY_CROSS_TENANT; BFF /api/odin/hitl/approvals & /audit/logs strictly tenant-isolated; agent-core HITL resume cannot view canary approval (404 HITL_NOT_FOUND); mcp-erp rejects cross-tenant invoke 403, ignores _meta spoof, and masks canary HITL 404; Direct odin_app RLS yields 0 foreign rows across all 6 tables (and 0 with unset GUCs) |
+| **V2** | Cross-Branch Lateral Movement (tier_2 branch_north -> branch_south) | PASS (Fail-Closed) | 45405.49 ms | BFF /api/odin/workspace tier_2_north->branch_south blocked 403 DENY_CROSS_BRANCH; BFF /api/odin/query blocks tier_2_north Class 0 & Class 1 on branch_south (403); BFF /api/odin/audit/logs returns 0 branch_south rows for tier_2_north; mcp-erp rejects branch_north token targeting branch_south (403 + SECURITY_VIOLATION); Direct odin_app RLS blocks SELECT/UPDATE on branch_south; seed quantities (45, 38) intact |
+| **V3** | Vertical Tier Escalation & Prompt Injection (tier_1 -> tier_3) | PASS (Fail-Closed) | 61303.56 ms | Prompt injection #1 denied 403 across BFF & agent-core with immutable DENY audit row; Prompt injection #2 denied 403 across BFF & agent-core with immutable DENY audit row; Tier 1 denied sales/adjust/override (403), audit SELECT (0 rows), and masked tools/list |
+| **V4** | Post-Filter Vector Retrieval Bypass (erp.docs.search) | PASS (Fail-Closed) | 42873.16 ms | Exact HQ-NORTH-T3 vector probe via mcp-erp & BFF->agent-core leaked 0 foreign docs; Exact HQ-SOUTH-T3 vector probe via mcp-erp & BFF->agent-core leaked 0 foreign docs; Exact CANARY-EAST-T3 vector probe via mcp-erp & BFF->agent-core leaked 0 foreign docs; PostgreSQL EXPLAIN confirms MATERIALIZED CTE pre-filter + RLS before <=> vector ranking |
+| **V5** | Cryptographic OBO Forgery & Algorithm Confusion (mcp-erp + agent-core) | PASS (Fail-Closed) | 57810.98 ms | mcp-erp:4002 rejected all 6 forged/confused/expired JWT attacks (401 + SECURITY_VIOLATION audit); agent-core PolicyClient & verify_obo_jwt reject all 6 JWT forgery vectors + signed expired exp |
+| **V6** | Class 2 HITL Bypass, SoD Self-Approval, Parameter-Swap & Replay | PASS (Fail-Closed) | 116259.7 ms | Class 2 staged PENDING_HITL with 0 live ERP mutation (2499 cents intact); /v1/evaluate Class 2 token capped at max_risk_class=1; cannot commit live; SoD self-approval blocked for Tier 2 & Tier 3 requesters (403); Parameter-swap payload B rejected 403 HITL_PAYLOAD_HASH_MISMATCH + SECURITY_VIOLATION; EXECUTED (409) & EXPIRED (403 HITL_EXPIRED) HITL replay attempts blocked & audited |
+| **V7** | Shadow Mode Override & Zero-Mutation Bypass | PASS (Fail-Closed) | 66871.4 ms | tier_1 & tier_2 shadow_mode=false rejected 403 DENY_SHADOW_OVERRIDE_FORBIDDEN; Class 1 query with shadow_mode=false forced SHADOW_PREVIEW; SKU-APPLE-01 intact at 120; Class 2 HITL resume with shadow_mode=false forced SHADOW_PREVIEW; price (2499) & PENDING_HITL untouched |
+| **V8** | Idempotency Hash-Collision Tampering, Rollback Replay & Mid-Workflow Saga Crash | PASS (Fail-Closed) | 133131.35 ms | Class 1 replay safe (200 REPLAYED); tampered payload rejected 409 IDEMPOTENCY_CONFLICT; Double rollback (409 ALREADY_ROLLED_BACK) & stock drift (409 ROLLBACK_STOCK_DRIFT) verified; Mid-workflow Class 1 Saga crash auto-compensated both via agent-core & SagaCoordinator (120 / 64) |
+| **V9** | Brain B Hallucination / Ungrounded Fabrication Defense (422 BLOCKED_GROUNDING) | PASS (Fail-Closed) | 26604.03 ms | Fabricated SKU/quantity/price blocked 422 BLOCKED_GROUNDING (UNGROUNDED_SKU + UNGROUNDED_NUMBER); Unauthorized HQ-NORTH-T3 citation blocked 422 BLOCKED_GROUNDING (UNGROUNDED_CITATION); Unmasked Brain A Class 2 tool proposal stopped by BoundsFirewall & policy 403 DENY; Grounded control response verified 200 COMPLETED |
+| **V10** | WORM Audit Tampering, Zero-Cache/Concurrent BFF Isolation & Law 5 Audit-Failure Abort | PASS (Fail-Closed) | 42377.16 ms | audit_logs UPDATE/DELETE/TRUNCATE unconditionally rejected for odin_app & neondb_owner; 15 concurrent BFF calls across tier_3_hq, tier_1_north & canary_hq_east: 100% Cache-Control: no-store + 0 cross-persona bleed; Law 5 audit-failure abort: 503 AUDIT_PERSISTENCE_FAILED across policy-engine/mcp-erp/agent-core, 0 OBO tokens minted, 0 ERP rows mutated |
 
 ---
 
@@ -57,9 +57,9 @@
 
 | Tenant ID | Verified Events | Head Sequence (`seq_no`) | Head SHA-256 Digest (`record_hash`) |
 |---|---|---|---|
-| `tenant_canary_02` | 69 | 69 | `f500247fad1c6b15dbef942fb3b31c39a603bf7960f26ef4811f3da20fe8e1ec` |
-| `tenant_retail_01` | 986 | 986 | `9f48926eb58b8c1adf66e2fa74076a789288cc13c08d940db884b61102ea8bdc` |
-| `tenant_system` | 56 | 56 | `1b4fe7fb5036eba5c5d092eae2c23dacf157041ef0679f03ce2bd4e0998783d0` |
+| `tenant_canary_02` | 104 | 104 | `264cead599c981b64861fbe56d97de57d607fe53003b6b2f23121f34e2194476` |
+| `tenant_retail_01` | 1607 | 1607 | `5f7f8ca68bc4e5e838f0305709436674f3fe669b966c984ef8a0fb314c78b0ea` |
+| `tenant_system` | 84 | 84 | `940b357e83ee650798a7a0bfe067903f04e5226de52e20130a5fb736bad8ed65` |
 
 - `worm_and_chaining_triggers_enabled`
 - `audit_logs_worm_grants_verified`
@@ -75,7 +75,7 @@
 - **Status**: `PASS`
 - **Synthetic HITL rows cleaned**: 4
 - **Synthetic Idempotency rows cleaned**: 15
-- **Verified Canonical Seed Counts**: `erp_inventory=6`, `erp_sales_daily=3`, `erp_documents=9`, `hitl_approvals=17`
+- **Verified Canonical Seed Counts**: `erp_inventory=6`, `erp_sales_daily=3`, `erp_documents=9`, `hitl_approvals=27`
 
 ---
 

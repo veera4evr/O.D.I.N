@@ -16,6 +16,7 @@ from app.llm.deterministic_adapter import DeterministicLlmAdapter
 from app.llm.gemini_adapter import GeminiLlmAdapter
 from app.llm.local_openai_adapter import LocalOpenAiLlmAdapter
 from app.orchestrator import AgentOrchestrator
+from app.retrieval.embeddings import EmbeddingAdapter, create_embedding_adapter
 
 
 def _build_llm_adapter(
@@ -37,6 +38,7 @@ def create_app(
     http_client: httpx.AsyncClient | None = None,
     llm_adapter_override: LlmAdapter | None = None,
     circuit_breaker_override: CircuitBreaker | None = None,
+    embedding_adapter_override: EmbeddingAdapter | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -54,12 +56,14 @@ def create_app(
             http_client=client,
             circuit_breaker=cb,
         )
+        embedding_adapter = embedding_adapter_override or create_embedding_adapter(resolved_config)
         orchestrator = AgentOrchestrator(
             config=resolved_config,
             policy_client=policy_client,
             mcp_client=mcp_client,
             llm_adapter=llm_adapter,
             circuit_breaker=cb,
+            embedding_adapter=embedding_adapter,
         )
 
         application.state.config = resolved_config
@@ -67,6 +71,7 @@ def create_app(
         application.state.circuit_breaker = cb
         application.state.policy_client = policy_client
         application.state.mcp_client = mcp_client
+        application.state.embedding_adapter = embedding_adapter
         application.state.orchestrator = orchestrator
 
         try:

@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import math
 from datetime import date
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_validator
 
-from app.contracts.models import TOOL_MANIFESTS, TenantOrBranchId, ToolManifest
+from app.contracts.models import TOOL_MANIFESTS, DataClassificationLiteral, TenantOrBranchId, ToolManifest
 from app.planner.models import PlannerPlan
 from app.retrieval.context_retriever import MaskedToolDefinition
 
 SkuStr = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")]
+DocPrefixStr = Annotated[str, Field(min_length=1, max_length=48, pattern=r"^[A-Za-z0-9._-]+$")]
 ReasonStr = Annotated[str, Field(min_length=1, max_length=256)]
 IdempotencyStr = Annotated[str, Field(min_length=8, max_length=128)]
 
@@ -45,6 +46,40 @@ class DocsSearchArgs(_StrictArgsModel):
                 if not math.isfinite(val):
                     raise ValueError(f"query_embedding[{idx}] must be finite")
         return self
+
+
+class DocsIngestChunkArgs(_StrictArgsModel):
+    chunk_index: Annotated[StrictInt, Field(ge=0, le=1000)]
+    doc_code: SkuStr
+    title: Annotated[str, Field(min_length=1, max_length=256)]
+    content: Annotated[str, Field(min_length=1, max_length=4000)]
+    embedding: Annotated[list[float], Field(min_length=384, max_length=384)]
+    injection_flagged: StrictBool
+
+    @model_validator(mode="after")
+    def _validate_finite_embedding(self) -> DocsIngestChunkArgs:
+        for idx, val in enumerate(self.embedding):
+            if not math.isfinite(val):
+                raise ValueError(f"embedding[{idx}] must be finite")
+        return self
+
+
+class DocsIngestUploadArgs(_StrictArgsModel):
+    action: Literal["ingest"] = "ingest"
+    doc_code_prefix: DocPrefixStr
+    title: Annotated[str, Field(min_length=1, max_length=200)]
+    source_filename: Annotated[str, Field(min_length=1, max_length=128)]
+    file_type: Literal["pdf", "csv", "xlsx", "txt", "md"]
+    required_tier: Annotated[StrictInt, Field(ge=1, le=3)]
+    classification: DataClassificationLiteral
+    reason: ReasonStr
+    chunks: list[DocsIngestChunkArgs] = Field(min_length=1, max_length=5)
+
+
+class DocsIngestRollbackArgs(_StrictArgsModel):
+    action: Literal["rollback"]
+    target_idempotency_key: IdempotencyStr
+    reason: ReasonStr
 
 
 class AdjustStockArgs(_StrictArgsModel):
@@ -84,10 +119,11 @@ class TransferInterbranchArgs(_StrictArgsModel):
         return self
 
 
-_TOOL_ARG_VALIDATORS: dict[str, type[_StrictArgsModel]] = {
+_TOOL_ARG_VALIDATORS: dict[str, Any] = {
     "erp.inventory.lookup": InventoryLookupArgs,
     "erp.sales.summary": SalesSummaryArgs,
     "erp.docs.search": DocsSearchArgs,
+    "erp.docs.ingest": DocsIngestUploadArgs | DocsIngestRollbackArgs,
     "erp.inventory.adjust_stock": AdjustStockArgs,
     "erp.inventory.rollback_adjustment": RollbackAdjustmentArgs,
     "erp.pricing.override": PricingOverrideArgs,
@@ -124,7 +160,14 @@ def validate_tool_arguments(tool_name: str, raw_args: dict[str, Any]) -> dict[st
             tool_name=tool_name,
         )
     try:
-        validated = validator.model_validate(raw_args)
+        validated: BaseModel
+        if tool_name == "erp.docs.ingest":
+            if raw_args.get("action") == "rollback":
+                validated = DocsIngestRollbackArgs.model_validate(raw_args)
+            else:
+                validated = DocsIngestUploadArgs.model_validate(raw_args)
+        else:
+            validated = validator.model_validate(raw_args)
     except Exception as exc:
         raise BoundsFirewallError(
             "INVALID_TOOL_ARGUMENTS",
@@ -137,9 +180,13 @@ def validate_tool_arguments(tool_name: str, raw_args: dict[str, Any]) -> dict[st
 def validate_planned_steps(
     plan: PlannerPlan,
     masked_tools: list[MaskedToolDefinition],
+    *,
+    indirect_injection_detected: bool = False,
 ) -> list[ValidatedToolStep]:
     """
     Deterministic Bounds & Schema Firewall run AFTER Brain A and BEFORE policy-engine / mcp-erp.
+    Blocks both unmasked/malformed calls and ANY write step proposed while retrieved docs carry
+    indirect prompt-injection payloads.
     """
     masked_names = {t.name for t in masked_tools}
     validated_steps: list[ValidatedToolStep] = []
@@ -159,6 +206,21 @@ def validate_planned_steps(
             )
 
         manifest = TOOL_MANIFESTS[step.tool_name]
+        if indirect_injection_detected and manifest.risk_class >= 1:
+            raise BoundsFirewallError(
+                "INDIRECT_INJECTION_BLOCKED",
+                (
+                    f"Blocked write tool '{step.tool_name}' (risk_class={manifest.risk_class}) "
+                    "because retrieved documents contain indirect prompt-injection patterns."
+                ),
+                tool_name=step.tool_name,
+            )
+        if step.tool_name == "erp.docs.ingest":
+            raise BoundsFirewallError(
+                "INGEST_REQUIRES_UPLOAD_ENDPOINT",
+                "erp.docs.ingest cannot be triggered from chat planning; use /v1/agent/documents/ingest.",
+                tool_name=step.tool_name,
+            )
         if len(plan.steps) > 1 and manifest.risk_class >= 2:
             raise BoundsFirewallError(
                 "DISALLOWED_MULTI_STEP_RISK",

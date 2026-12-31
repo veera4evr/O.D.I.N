@@ -193,6 +193,47 @@ export interface UpstreamJsonResult {
   readonly data: Record<string, unknown>;
 }
 
+async function readUpstreamJsonResponse(
+  url: string,
+  response: Response,
+): Promise<UpstreamJsonResult> {
+  const rawText = await response.text();
+  let parsed: unknown = {};
+  if (rawText.trim().length > 0) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        data: {
+          error: "UPSTREAM_INVALID_JSON",
+          verdict: "ERROR",
+          message: `Upstream service at ${url} returned non-JSON response (${response.status}).`,
+        },
+      };
+    }
+  }
+
+  if (!isJsonRecord(parsed)) {
+    return {
+      ok: false,
+      status: 502,
+      data: {
+        error: "UPSTREAM_INVALID_SHAPE",
+        verdict: "ERROR",
+        message: `Upstream service at ${url} returned unexpected JSON shape.`,
+      },
+    };
+  }
+
+  return {
+    ok: response.ok,
+    status: response.status,
+    data: parsed,
+  };
+}
+
 export async function fetchUpstreamJson(
   url: string,
   options: {
@@ -222,42 +263,7 @@ export async function fetchUpstreamJson(
       signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS),
       ...(serializedBody !== undefined ? { body: serializedBody } : {}),
     });
-
-    const rawText = await response.text();
-    let parsed: unknown = {};
-    if (rawText.trim().length > 0) {
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        return {
-          ok: false,
-          status: 502,
-          data: {
-            error: "UPSTREAM_INVALID_JSON",
-            verdict: "ERROR",
-            message: `Upstream service at ${url} returned non-JSON response (${response.status}).`,
-          },
-        };
-      }
-    }
-
-    if (!isJsonRecord(parsed)) {
-      return {
-        ok: false,
-        status: 502,
-        data: {
-          error: "UPSTREAM_INVALID_SHAPE",
-          verdict: "ERROR",
-          message: `Upstream service at ${url} returned unexpected JSON shape.`,
-        },
-      };
-    }
-
-    return {
-      ok: response.ok,
-      status: response.status,
-      data: parsed,
-    };
+    return await readUpstreamJsonResponse(url, response);
   } catch (err) {
     return {
       ok: false,
@@ -266,6 +272,33 @@ export async function fetchUpstreamJson(
         error: "UPSTREAM_UNREACHABLE",
         verdict: "ERROR",
         message: err instanceof Error ? err.message : "Failed to reach upstream O.D.I.N. service.",
+      },
+    };
+  }
+}
+
+export async function fetchUpstreamMultipart(
+  url: string,
+  formData: FormData,
+  timeoutMs = 60_000,
+): Promise<UpstreamJsonResult> {
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { Accept: "application/json" },
+      body: formData,
+      cache: "no-store",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return await readUpstreamJsonResponse(url, response);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      data: {
+        error: "UPSTREAM_UNREACHABLE",
+        verdict: "ERROR",
+        message: err instanceof Error ? err.message : "Failed to upload document to upstream agent-core.",
       },
     };
   }

@@ -434,11 +434,11 @@ test("HTTP hardening (415/413/400/401/503) & MCP JSON-RPC 2.0 Dynamic Tool Maski
     const res400 = await postJson(`${baseUrl}/v1/tools/invoke`, "{not-json");
     assert.equal(res400.status, 400);
 
-    // /v1/tools/manifest exposes all 7 tools
+    // /v1/tools/manifest exposes all 8 tools
     const manifestRes = await fetch(`${baseUrl}/v1/tools/manifest`);
     assert.equal(manifestRes.status, 200);
     const manifestJson = await manifestRes.json();
-    assert.equal(manifestJson.tools.length, 7);
+    assert.equal(manifestJson.tools.length, 8);
 
     // /v1/mcp stateless server/discover & initialize
     const discover = await postJson(`${baseUrl}/v1/mcp`, {
@@ -702,5 +702,106 @@ test("GET /v1/audit/logs fails closed on missing/HS256 token, missing Class 0 sc
       headers: { Authorization: `Bearer ${readJwt}` },
     });
     assert.equal(badEventType.status, 400);
+  });
+});
+
+test("erp.docs.ingest argument validation and anti-escalation gating fail closed", async () => {
+  const unitVec = Array.from({ length: 384 }, (_, idx) => (idx === 0 ? 1 : 0));
+
+  // Valid ingest args
+  assert.equal(
+    validateToolArguments("erp.docs.ingest", {
+      doc_code_prefix: "DOC-TEST-001",
+      title: "Test PDF",
+      source_filename: "test.pdf",
+      file_type: "pdf",
+      required_tier: 2,
+      classification: "branch_confidential",
+      reason: "Upload branch SOP",
+      chunks: [
+        {
+          chunk_index: 0,
+          doc_code: "DOC-TEST-001-C001",
+          title: "Test PDF (Part 1/1)",
+          content: "Branch SOP guidance",
+          embedding: unitVec,
+          injection_flagged: false,
+        },
+      ],
+    }).ok,
+    true,
+  );
+
+  // Mismatched required_tier <-> classification rejected
+  assert.equal(
+    validateToolArguments("erp.docs.ingest", {
+      doc_code_prefix: "DOC-TEST-002",
+      title: "Mismatch",
+      source_filename: "test.pdf",
+      file_type: "pdf",
+      required_tier: 2,
+      classification: "hq_restricted",
+      reason: "Bad classification",
+      chunks: [
+        {
+          chunk_index: 0,
+          doc_code: "DOC-TEST-002-C001",
+          title: "Mismatch",
+          content: "Body",
+          embedding: unitVec,
+          injection_flagged: false,
+        },
+      ],
+    }).ok,
+    false,
+  );
+
+  // Tier 1 token attempting erp.docs.ingest fails closed with DENY_TIER_INSUFFICIENT
+  await withMockServer({}, async ({ baseUrl, keyBundle }) => {
+    const t1Claims = makeClaims(keyBundle, {
+      tier: 1,
+      max_risk_class: 0,
+      allowed_tools: ["erp.docs.ingest"],
+    });
+    const t1Jwt = signTestJwt(t1Claims, keyBundle);
+    const t1Res = await postJson(
+      `${baseUrl}/v1/tools/invoke`,
+      {
+        invocation_id: randomUUID(),
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        tenant_id: "tenant_retail_01",
+        branch_id: "branch_north",
+        actor_sub: "associate_north_01",
+        actor_tier: 1,
+        obo_token_jti: t1Claims.jti,
+        shadow_mode: true,
+        idempotency_key: "unit-docs-t1-001",
+        arguments: {
+          doc_code_prefix: "DOC-T1-BLOCK",
+          title: "Blocked",
+          source_filename: "blocked.txt",
+          file_type: "txt",
+          required_tier: 1,
+          classification: "operational",
+          reason: "Attempted Tier 1 ingest",
+          chunks: [
+            {
+              chunk_index: 0,
+              doc_code: "DOC-T1-BLOCK-C001",
+              title: "Blocked",
+              content: "Blocked",
+              embedding: unitVec,
+              injection_flagged: false,
+            },
+          ],
+        },
+        hitl_approval_id: null,
+        requested_at: new Date().toISOString(),
+      },
+      { Authorization: `Bearer ${t1Jwt}` },
+    );
+    assert.equal(t1Res.status, 403);
+    assert.equal(t1Res.json.error, "DENY_TIER_INSUFFICIENT");
   });
 });

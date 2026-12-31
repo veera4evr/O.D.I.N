@@ -283,6 +283,14 @@ export function authorizeOboScope(
     );
   }
 
+  if (manifest.tool_name === "erp.docs.ingest" && claims.tier < manifest.min_tier) {
+    throw new OboAuthError(
+      403,
+      "DENY_TIER_INSUFFICIENT",
+      `Token tier ${claims.tier} is below minimum Tier ${manifest.min_tier} required for '${manifest.tool_name}'.`,
+    );
+  }
+
   if (claims.tier === 1 && manifest.risk_class > 0) {
     throw new OboAuthError(
       403,

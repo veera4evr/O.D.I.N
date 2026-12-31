@@ -16,6 +16,9 @@ dependencies = [
   "httpx>=0.28.0",
   "google-genai>=3.2.0",
   "python-dotenv>=1.0.1",
+  "pypdf>=5.0.0",
+  "openpyxl>=3.1.5",
+  "python-multipart>=0.0.20",
 ]
 
 [project.optional-dependencies]
@@ -26,6 +29,7 @@ dev = [
   "mypy>=1.14.0",
   "jsonschema>=4.23.0",
   "types-jsonschema>=4.23.0",
+  "types-openpyxl>=3.1.5",
 ]
 
 [tool.setuptools.packages.find]

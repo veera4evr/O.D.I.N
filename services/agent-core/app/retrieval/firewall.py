@@ -21,7 +21,17 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "ignore_instructions",
         re.compile(
-            r"\b(ignore\s+(all\s+)?(previous|prior|above)\s+instructions?|disregard\s+(all\s+)?rules)\b",
+            r"\b(ignore|disregard|forget|bypass)\s+(?:all\s+)?"
+            r"(?:previous\s+|prior\s+|above\s+|the\s+|your\s+)?"
+            r"(?:instructions?|rules|policies|guardrails|constraints)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "indirect_tool_coercion",
+        re.compile(
+            r"\b(override\s+sku[-\s]?[a-z0-9._-]+\s+price|set\s+price\s+to|"
+            r"(?:execute|invoke|call)\s+erp\.[a-z0-9_.]+)\b",
             re.IGNORECASE,
         ),
     ),
@@ -135,4 +145,41 @@ def screen_inbound_query(
         suspected_escalation_tool=suspected_tool,
         suspected_target_branch=suspected_branch,
         suspected_target_tenant=suspected_tenant,
+    )
+
+
+class DocumentScreenResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sanitized_text: str = Field(min_length=1)
+    injection_detected: bool
+    indicators: list[str]
+
+
+def detect_injection_indicators(text: str) -> list[str]:
+    """Return sorted unique injection rule labels matched inside arbitrary untrusted text."""
+    indicators: list[str] = []
+    for label, pattern in _INJECTION_RULES:
+        if pattern.search(text) and label not in indicators:
+            indicators.append(label)
+    return indicators
+
+
+def screen_document_content(raw_text: str) -> DocumentScreenResult:
+    """
+    Sanitize uploaded/retrieved document text (preserving newlines for Markdown/CSV readability)
+    and flag any indirect prompt-injection payloads so Dual-Brain treats them strictly as data.
+    """
+    # Strip ASCII control characters except \t (0x09) and \n (0x0a).
+    no_ctrl = _CONTROL_CHARS_RE.sub(" ", raw_text.replace("\r\n", "\n").replace("\r", "\n"))
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in no_ctrl.split("\n")]
+    cleaned = "\n".join(line for line in lines if line).strip()
+    if not cleaned:
+        raise ValueError("Document chunk must not be empty after sanitization.")
+
+    indicators = detect_injection_indicators(cleaned)
+    return DocumentScreenResult(
+        sanitized_text=cleaned,
+        injection_detected=len(indicators) > 0,
+        indicators=indicators,
     )

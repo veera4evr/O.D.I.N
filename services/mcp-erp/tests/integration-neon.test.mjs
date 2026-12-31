@@ -1003,3 +1003,253 @@ test("Live Neon integration: all 7 tools, RLS pre-filter, Shadow Mode, Class 1 r
     await policyRuntime.close();
   }
 });
+
+test("Live Neon erp.docs.ingest: Shadow SAVEPOINT, anti-escalation, no-overwrite 409, RLS isolation, and Class 1 rollback", async () => {
+  const policyRuntime = createPolicyEngineRuntime({
+    hostOverride: "127.0.0.1",
+    portOverride: 0,
+    shadowModeDefaultOverride: true,
+  });
+  const mcpRuntime = createMcpErpRuntime({
+    hostOverride: "127.0.0.1",
+    portOverride: 0,
+  });
+
+  await new Promise((resolve) => policyRuntime.server.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => mcpRuntime.server.listen(0, "127.0.0.1", resolve));
+
+  const policyUrl = `http://127.0.0.1:${policyRuntime.server.address().port}`;
+  const mcpUrl = `http://127.0.0.1:${mcpRuntime.server.address().port}`;
+  const dbClient = new Client(createPoolConfig(loadMcpErpConfig().databaseAppUrl));
+  await dbClient.connect();
+
+  const runTag = randomUUID().slice(0, 8);
+  const hqDocPrefix = `DOC-NEON-${runTag}`.toUpperCase();
+  const hqDocCode = `${hqDocPrefix}-C001`;
+  const unitVec = Array.from({ length: 384 }, (_, idx) => (idx === 0 ? 1 : 0));
+
+  async function cleanupSyntheticDocs() {
+    await dbClient.query("BEGIN");
+    try {
+      await dbClient.query("SELECT set_config('app.tenant_id', 'tenant_retail_01', true)");
+      await dbClient.query("SELECT set_config('app.tier', '3', true)");
+      await dbClient.query("SELECT set_config('app.branch_id', 'branch_north', true)");
+      await dbClient.query("SELECT set_config('app.authorized_branches', 'branch_north,branch_south', true)");
+      await dbClient.query("DELETE FROM erp_documents WHERE doc_code = $1", [hqDocCode]);
+      await dbClient.query("COMMIT");
+    } catch {
+      await dbClient.query("ROLLBACK").catch(() => undefined);
+    }
+  }
+
+  try {
+    // 1. Tier 1 denied by policy-engine with DENY_TIER_INSUFFICIENT
+    const t1Eval = await mintOboFromPolicyEngine(
+      policyUrl,
+      { sub: "associate_north_01", tenant_id: "tenant_retail_01", tier: 1, branch_id: "branch_north" },
+      {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_north",
+        shadow_mode: true,
+      },
+    );
+    assert.equal(t1Eval.status, 403);
+    assert.equal(t1Eval.json.decision.reason_code, "DENY_TIER_INSUFFICIENT");
+
+    // 2. Tier 2 attempting required_tier=3 rejected 403 DENY_TIER_INSUFFICIENT on mcp-erp
+    const t2Eval = await mintOboFromPolicyEngine(
+      policyUrl,
+      { sub: "manager_north_01", tenant_id: "tenant_retail_01", tier: 2, branch_id: "branch_north" },
+      {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_north",
+        shadow_mode: true,
+      },
+    );
+    assert.equal(t2Eval.status, 200);
+    const t2EscalateRes = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(t2Eval.json.token_claims, {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        shadow_mode: true,
+        idempotency_key: `docs-t2-esc-${runTag}`,
+        arguments: {
+          doc_code_prefix: hqDocPrefix,
+          title: "Escalated HQ Doc",
+          source_filename: "hq.pdf",
+          file_type: "pdf",
+          required_tier: 3,
+          classification: "hq_restricted",
+          reason: "Escalation probe",
+          chunks: [
+            {
+              chunk_index: 0,
+              doc_code: hqDocCode,
+              title: "Escalated HQ Doc (Part 1/1)",
+              content: "Should not persist",
+              embedding: unitVec,
+              injection_flagged: false,
+            },
+          ],
+        },
+      }),
+      { Authorization: `Bearer ${t2Eval.json.obo_token}` },
+    );
+    assert.equal(t2EscalateRes.status, 403);
+    assert.equal(t2EscalateRes.json.error, "DENY_TIER_INSUFFICIENT");
+
+    // 3. Tier 3 Shadow Mode SAVEPOINT preview (zero live DB mutation)
+    const t3ShadowEval = await mintOboFromPolicyEngine(
+      policyUrl,
+      {
+        sub: "hq_admin_01",
+        tenant_id: "tenant_retail_01",
+        tier: 3,
+        branch_id: "branch_north",
+        authorized_branches: ["branch_north", "branch_south"],
+      },
+      {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_north",
+        shadow_mode: true,
+      },
+    );
+    const shadowArgs = {
+      doc_code_prefix: hqDocPrefix,
+      title: "Q4 Supplier Contract",
+      source_filename: "q4_contract.pdf",
+      file_type: "pdf",
+      required_tier: 3,
+      classification: "hq_restricted",
+      reason: "Ingest HQ Q4 supplier contract",
+      chunks: [
+        {
+          chunk_index: 0,
+          doc_code: hqDocCode,
+          title: "Q4 Supplier Contract (Part 1/1)",
+          content: "Confidential HQ supplier addendum: Espresso rebate tier unlocks at 7500 units.",
+          embedding: unitVec,
+          injection_flagged: false,
+        },
+      ],
+    };
+    const shadowRes = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(t3ShadowEval.json.token_claims, {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        shadow_mode: true,
+        idempotency_key: `docs-shadow-${runTag}`,
+        arguments: shadowArgs,
+      }),
+      { Authorization: `Bearer ${t3ShadowEval.json.obo_token}` },
+    );
+    assert.equal(shadowRes.status, 200);
+    assert.equal(shadowRes.json.status, "SHADOW_PREVIEW");
+    assert.equal(shadowRes.json.simulated, true);
+    assert.equal(shadowRes.json.data.after.chunk_count, 1);
+
+    // 4. Toggle Shadow OFF -> Live ingest -> Replay -> Hash conflict 409 -> Doc_code overwrite 409
+    await toggleShadowMode(policyUrl, "tenant_retail_01", false);
+    const t3LiveEval = await mintOboFromPolicyEngine(
+      policyUrl,
+      {
+        sub: "hq_admin_01",
+        tenant_id: "tenant_retail_01",
+        tier: 3,
+        branch_id: "branch_north",
+        authorized_branches: ["branch_north", "branch_south"],
+      },
+      {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_north",
+        shadow_mode: false,
+      },
+    );
+    const liveKey = `docs-live-${runTag}`;
+    const liveInv = buildInvocation(t3LiveEval.json.token_claims, {
+      tool_name: "erp.docs.ingest",
+      risk_class: 1,
+      shadow_mode: false,
+      idempotency_key: liveKey,
+      arguments: shadowArgs,
+    });
+    const liveRes = await postJson(`${mcpUrl}/v1/tools/invoke`, liveInv, {
+      Authorization: `Bearer ${t3LiveEval.json.obo_token}`,
+    });
+    assert.equal(liveRes.status, 200);
+    assert.equal(liveRes.json.status, "EXECUTED");
+    assert.deepEqual(liveRes.json.data.inserted_doc_codes, [hqDocCode]);
+
+    // Replay returns 200 REPLAYED
+    const replayRes = await postJson(`${mcpUrl}/v1/tools/invoke`, liveInv, {
+      Authorization: `Bearer ${t3LiveEval.json.obo_token}`,
+    });
+    assert.equal(replayRes.status, 200);
+    assert.equal(replayRes.json.status, "REPLAYED");
+
+    // Mutated payload with same key -> 409 IDEMPOTENCY_CONFLICT
+    const hashConflict = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(t3LiveEval.json.token_claims, {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        shadow_mode: false,
+        idempotency_key: liveKey,
+        arguments: { ...shadowArgs, reason: "Mutated reason" },
+      }),
+      { Authorization: `Bearer ${t3LiveEval.json.obo_token}` },
+    );
+    assert.equal(hashConflict.status, 409);
+    assert.equal(hashConflict.json.error, "IDEMPOTENCY_CONFLICT");
+
+    // New key with colliding doc_code -> 409 DOC_CODE_CONFLICT (no silent overwrite)
+    const overwriteAttempt = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(t3LiveEval.json.token_claims, {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        shadow_mode: false,
+        idempotency_key: `docs-overwrite-${runTag}`,
+        arguments: shadowArgs,
+      }),
+      { Authorization: `Bearer ${t3LiveEval.json.obo_token}` },
+    );
+    assert.equal(overwriteAttempt.status, 409);
+    assert.equal(overwriteAttempt.json.error, "DOC_CODE_CONFLICT");
+
+    // 5. Class 1 Rollback removes the uploaded chunk cleanly
+    const rbRes = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(t3LiveEval.json.token_claims, {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        shadow_mode: false,
+        idempotency_key: `docs-rb-${runTag}`,
+        arguments: {
+          action: "rollback",
+          target_idempotency_key: liveKey,
+          reason: "Cleanup test document via Class 1 rollback",
+        },
+      }),
+      { Authorization: `Bearer ${t3LiveEval.json.obo_token}` },
+    );
+    assert.equal(rbRes.status, 200);
+    assert.equal(rbRes.json.data.rolled_back, true);
+    assert.deepEqual(rbRes.json.data.deleted_doc_codes, [hqDocCode]);
+  } finally {
+    await cleanupSyntheticDocs();
+    await dbClient.end();
+    await mcpRuntime.close();
+    await policyRuntime.close();
+  }
+});

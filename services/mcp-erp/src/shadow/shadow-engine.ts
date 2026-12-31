@@ -1,9 +1,12 @@
 import type { PoolClient } from "pg";
 import { RiskGateError } from "../risk-gate/errors.js";
 import {
+  deleteErpDocumentsByCodes,
+  findExistingDocCodes,
   getIdempotencyEntryForUpdate,
   getInventoryForUpdate,
   getInventoryReadOnly,
+  insertErpDocumentChunks,
   updateInventoryQuantity,
   updateInventoryUnitPrice,
   upsertTransferredInventory,
@@ -11,6 +14,8 @@ import {
 import type { RlsPostgresStore } from "../store/rls-db.js";
 import type {
   AdjustStockArgs,
+  DocsIngestRollbackArgs,
+  DocsIngestUploadArgs,
   PricingOverrideArgs,
   RollbackAdjustmentArgs,
   TransferInterbranchArgs,
@@ -18,10 +23,12 @@ import type {
 
 export interface ShadowDiffResult {
   readonly simulated: true;
-  readonly table: "erp_inventory";
+  readonly table: "erp_inventory" | "erp_documents";
   readonly operation:
     | "adjust_stock"
     | "rollback_adjustment"
+    | "docs_ingest"
+    | "docs_ingest_rollback"
     | "pricing_override"
     | "transfer_interbranch";
   readonly before: Record<string, unknown>;
@@ -387,6 +394,218 @@ export async function simulateTransferInterbranchShadow(
       delta: {
         from_branch_quantity: -params.args.quantity,
         to_branch_quantity: params.args.quantity,
+      },
+    };
+  });
+}
+
+function isUniqueViolation(err: unknown): boolean {
+  return (
+    err !== null &&
+    typeof err === "object" &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "23505"
+  );
+}
+
+export async function simulateDocsIngestShadow(
+  store: RlsPostgresStore,
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly actorTier: 2 | 3;
+    readonly args: DocsIngestUploadArgs;
+  },
+): Promise<ShadowDiffResult> {
+  if (params.args.required_tier > params.actorTier) {
+    throw new RiskGateError({
+      statusCode: 403,
+      errorCode: "DENY_TIER_INSUFFICIENT",
+      message: `Tier ${params.actorTier} principal cannot ingest document with required_tier=${params.args.required_tier} (${params.args.classification}).`,
+      auditEventType: "SECURITY_VIOLATION",
+      auditVerdict: "DENY",
+      toolName: "erp.docs.ingest",
+      riskClass: 1,
+    });
+  }
+
+  return store.withSavepoint(client, "sp_shadow_docs_ingest", async () => {
+    const docCodes = params.args.chunks.map((c) => c.doc_code);
+    const existing = await findExistingDocCodes(client, {
+      tenantId: params.tenantId,
+      branchId: params.branchId,
+      docCodes,
+    });
+    if (existing.length > 0) {
+      throw new RiskGateError({
+        statusCode: 409,
+        errorCode: "DOC_CODE_CONFLICT",
+        message: `Document doc_code(s) already exist in branch '${params.branchId}': ${existing.join(", ")}`,
+        auditEventType: "TOOL_EXECUTION",
+        auditVerdict: "DENY",
+        toolName: "erp.docs.ingest",
+        riskClass: 1,
+      });
+    }
+
+    let inserted;
+    try {
+      inserted = await insertErpDocumentChunks(client, {
+        tenantId: params.tenantId,
+        branchId: params.branchId,
+        requiredTier: params.args.required_tier,
+        classification: params.args.classification,
+        chunks: params.args.chunks,
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new RiskGateError({
+          statusCode: 409,
+          errorCode: "DOC_CODE_CONFLICT",
+          message: `One or more doc_codes already exist in branch '${params.branchId}'.`,
+          auditEventType: "TOOL_EXECUTION",
+          auditVerdict: "DENY",
+          toolName: "erp.docs.ingest",
+          riskClass: 1,
+        });
+      }
+      throw err;
+    }
+
+    const sampleChunks = params.args.chunks.slice(0, 3).map((chunk) => ({
+      chunk_index: chunk.chunk_index,
+      doc_code: chunk.doc_code,
+      title: chunk.title,
+      content_preview: chunk.content.slice(0, 180),
+      injection_flagged: chunk.injection_flagged,
+    }));
+
+    return {
+      simulated: true,
+      table: "erp_documents",
+      operation: "docs_ingest",
+      before: {
+        branch_id: params.branchId,
+        existing_doc_count: 0,
+        doc_codes: [],
+      },
+      after: {
+        branch_id: params.branchId,
+        doc_code_prefix: params.args.doc_code_prefix,
+        source_filename: params.args.source_filename,
+        file_type: params.args.file_type,
+        required_tier: params.args.required_tier,
+        classification: params.args.classification,
+        chunk_count: inserted.length,
+        doc_codes: inserted.map((r) => r.doc_code),
+        sample_chunks: sampleChunks,
+      },
+      delta: {
+        chunk_count: inserted.length,
+      },
+    };
+  });
+}
+
+export async function simulateDocsRollbackShadow(
+  store: RlsPostgresStore,
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly actorTier: 2 | 3;
+    readonly args: DocsIngestRollbackArgs;
+  },
+): Promise<ShadowDiffResult> {
+  return store.withSavepoint(client, "sp_shadow_docs_rollback", async () => {
+    const targetLedger = await getIdempotencyEntryForUpdate(client, {
+      tenantId: params.tenantId,
+      toolName: "erp.docs.ingest",
+      idempotencyKey: params.args.target_idempotency_key,
+    });
+    if (!targetLedger) {
+      throw new RiskGateError({
+        statusCode: 404,
+        errorCode: "ROLLBACK_TARGET_NOT_FOUND",
+        message: `No erp.docs.ingest entry found for idempotency_key '${params.args.target_idempotency_key}'.`,
+        auditEventType: "CLASS1_ROLLBACK",
+        auditVerdict: "ERROR",
+        toolName: "erp.docs.ingest",
+        riskClass: 1,
+      });
+    }
+    if (targetLedger.branch_id !== params.branchId) {
+      throw new RiskGateError({
+        statusCode: 403,
+        errorCode: "DENY_CROSS_BRANCH",
+        message: `Target ingestion belongs to branch '${targetLedger.branch_id}', not '${params.branchId}'.`,
+        auditEventType: "SECURITY_VIOLATION",
+        auditVerdict: "DENY",
+        toolName: "erp.docs.ingest",
+        riskClass: 1,
+      });
+    }
+    if (targetLedger.status !== "APPLIED") {
+      throw new RiskGateError({
+        statusCode: 409,
+        errorCode: "ALREADY_ROLLED_BACK",
+        message: `Target ingestion '${params.args.target_idempotency_key}' has status '${targetLedger.status}'.`,
+        auditEventType: "CLASS1_ROLLBACK",
+        auditVerdict: "DENY",
+        toolName: "erp.docs.ingest",
+        riskClass: 1,
+      });
+    }
+
+    const reqTier = Number(targetLedger.post_image?.required_tier ?? 2);
+    if (reqTier > params.actorTier) {
+      throw new RiskGateError({
+        statusCode: 403,
+        errorCode: "DENY_TIER_INSUFFICIENT",
+        message: `Tier ${params.actorTier} cannot roll back Tier ${reqTier} document ingestion.`,
+        auditEventType: "SECURITY_VIOLATION",
+        auditVerdict: "DENY",
+        toolName: "erp.docs.ingest",
+        riskClass: 1,
+      });
+    }
+
+    const rawCodes = targetLedger.post_image?.inserted_doc_codes;
+    const docCodes = Array.isArray(rawCodes) ? rawCodes.map(String) : [];
+    const deleted = await deleteErpDocumentsByCodes(client, {
+      tenantId: params.tenantId,
+      branchId: params.branchId,
+      docCodes,
+    });
+    if (deleted.length !== docCodes.length) {
+      throw new RiskGateError({
+        statusCode: 409,
+        errorCode: "ROLLBACK_DOC_DRIFT",
+        message: `Expected ${docCodes.length} ingested doc chunks for rollback, found ${deleted.length}.`,
+        auditEventType: "CLASS1_ROLLBACK",
+        auditVerdict: "DENY",
+        toolName: "erp.docs.ingest",
+        riskClass: 1,
+      });
+    }
+
+    return {
+      simulated: true,
+      table: "erp_documents",
+      operation: "docs_ingest_rollback",
+      before: {
+        branch_id: params.branchId,
+        chunk_count: docCodes.length,
+        doc_codes: docCodes,
+      },
+      after: {
+        branch_id: params.branchId,
+        chunk_count: 0,
+        doc_codes: [],
+      },
+      delta: {
+        chunk_count: -docCodes.length,
       },
     };
   });

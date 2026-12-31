@@ -8,6 +8,7 @@ export type KnownToolName =
   | "erp.inventory.lookup"
   | "erp.sales.summary"
   | "erp.docs.search"
+  | "erp.docs.ingest"
   | "erp.inventory.adjust_stock"
   | "erp.inventory.rollback_adjustment"
   | "erp.pricing.override"

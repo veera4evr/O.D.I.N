@@ -85,7 +85,7 @@ def test_schema_structure_parity_between_json_schema_and_pydantic() -> None:
 
 
 def test_tool_manifest_registry_matches_ts_parity() -> None:
-    assert len(TOOL_MANIFESTS) == 7
+    assert len(TOOL_MANIFESTS) == 8
     assert get_tool_manifest("erp.unknown.tool") is None
     registry, loaded = _build_registry()
     schema = loaded["tool-manifest.schema.json"]

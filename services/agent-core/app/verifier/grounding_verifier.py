@@ -11,7 +11,10 @@ if TYPE_CHECKING:
     from app.llm.base import LlmAdapter, VerifierSynthesisOutput
 
 _SKU_RE = re.compile(r"\b(SKU-[A-Za-z0-9._-]+)\b", re.IGNORECASE)
-_DOC_CODE_RE = re.compile(r"\b((?:SOP|MGR|HQ|CANARY)-[A-Za-z0-9_-]+)\b", re.IGNORECASE)
+_DOC_CODE_RE = re.compile(
+    r"\b((?:SOP|MGR|HQ|CANARY|DOC|PDF|CSV|XLSX|MD|TXT)-[A-Za-z0-9._-]+)\b",
+    re.IGNORECASE,
+)
 _UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
     re.IGNORECASE,
@@ -202,6 +205,8 @@ class GroundingVerifier:
         scrubbed = _UUID_RE.sub(" ", draft.answer)
         scrubbed = _SKU_RE.sub(" ", scrubbed)
         scrubbed = _DOC_CODE_RE.sub(" ", scrubbed)
+        for doc_code in allowed_docs:
+            scrubbed = re.sub(rf"\b{re.escape(doc_code)}\b", " ", scrubbed, flags=re.IGNORECASE)
         scrubbed = _TIER_CLASS_RE.sub(" ", scrubbed)
         for dm in _ISO_TS_RE.finditer(scrubbed):
             if dm.group(0)[:10] in allowed_dates:

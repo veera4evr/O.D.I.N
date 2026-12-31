@@ -98,6 +98,9 @@ async function restoreSeededInventory(dbClient) {
       `UPDATE erp_inventory SET quantity = 25, unit_price_cents = 2499
         WHERE tenant_id = 'tenant_retail_01' AND branch_id = 'branch_north' AND sku = 'SKU-ESPRESSO-03'`,
     );
+    await dbClient.query(
+      `DELETE FROM erp_documents WHERE tenant_id = 'tenant_retail_01' AND doc_code LIKE 'DOC-BFF-%'`,
+    );
     await dbClient.query("COMMIT");
   } catch (err) {
     await dbClient.query("ROLLBACK");
@@ -213,6 +216,7 @@ test("Live 4-service BFF E2E across Tier 1, Tier 2, Tier 3, Canary, Shadow Diff,
         POLICY_ENGINE_URL: policyUrl,
         MCP_ERP_URL: mcpUrl,
         ODIN_LLM_PROVIDER: "deterministic",
+        ODIN_EMBEDDING_PROVIDER: "deterministic",
       },
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
@@ -255,6 +259,8 @@ test("Live 4-service BFF E2E across Tier 1, Tier 2, Tier 3, Canary, Shadow Diff,
     assert.equal(healthJson.ok, true);
     assert.equal(healthJson.services.policy_engine.detail.db_role, "odin_app");
     assert.equal(healthJson.services.mcp_erp.detail.db_role, "odin_app");
+    assert.equal(healthJson.services.agent_core.detail.llm_provider, "deterministic");
+    assert.equal(healthJson.services.agent_core.detail.embedding_provider, "deterministic");
 
     // 2. Tier 1 Workspace: inventory visible, confidential sales 403, audit 0 rows
     const t1Ws = await postJson(`${uiUrl}/api/odin/workspace`, { persona_id: "tier_1_north" });
@@ -419,6 +425,85 @@ test("Live 4-service BFF E2E across Tier 1, Tier 2, Tier 3, Canary, Shadow Diff,
     const canaryAuditJson = await canaryAudit.json();
     assert.equal(canaryAuditJson.chain_integrity.status, "VALID");
     assert.ok(canaryAuditJson.logs.every((row) => row.tenant_id === "tenant_canary_02"));
+
+    // 8. Multimodal Documents Ingestion via BFF (Tier 1 403, Tier 2 escalation 403, Shadow preview, Tier 3 Live + RLS)
+    const uploadDoc = async (fields, content, filename, mime) => {
+      const form = new FormData();
+      form.append("file", new Blob([content], { type: mime }), filename);
+      for (const [k, v] of Object.entries(fields)) {
+        form.append(k, String(v));
+      }
+      const r = await fetch(`${uiUrl}/api/odin/documents/ingest`, { method: "POST", body: form });
+      return { status: r.status, headers: r.headers, json: await r.json() };
+    };
+
+    const t1Ingest = await uploadDoc(
+      { persona_id: "tier_1_north", required_tier: 1, classification: "operational", shadow_mode: "true" },
+      "Operational note",
+      "floor.txt",
+      "text/plain",
+    );
+    assert.equal(t1Ingest.status, 403);
+    assert.equal(t1Ingest.json.reason_code, "DENY_TIER_INSUFFICIENT");
+
+    const t2EscIngest = await uploadDoc(
+      { persona_id: "tier_2_north", required_tier: 3, classification: "hq_restricted", shadow_mode: "true" },
+      "Escalation attempt",
+      "hq.txt",
+      "text/plain",
+    );
+    assert.equal(t2EscIngest.status, 403);
+    assert.equal(t2EscIngest.json.reason_code, "DENY_TIER_INSUFFICIENT");
+
+    const bffDocPrefix = `DOC-BFF-${runTag.replace(/[^a-zA-Z0-9]/g, "").toUpperCase()}`;
+    const t3ShadowIngest = await uploadDoc(
+      {
+        persona_id: "tier_3_hq",
+        required_tier: 3,
+        classification: "hq_restricted",
+        shadow_mode: "true",
+        doc_code_prefix: `${bffDocPrefix}S`,
+      },
+      "Nordic Cold-Chain CLAUSE-99 rebate minimum is 8800 dollars.",
+      "nordic_shadow.txt",
+      "text/plain",
+    );
+    assert.equal(t3ShadowIngest.status, 200);
+    assert.equal(t3ShadowIngest.json.status, "SHADOW_PREVIEW");
+    assert.equal(t3ShadowIngest.json.simulated, true);
+
+    const t3LiveIngest = await uploadDoc(
+      {
+        persona_id: "tier_3_hq",
+        required_tier: 3,
+        classification: "hq_restricted",
+        shadow_mode: "false",
+        doc_code_prefix: bffDocPrefix,
+        idempotency_key: `bff-doc-${runTag}`,
+      },
+      "Nordic Cold-Chain CLAUSE-99 rebate minimum is 8800 dollars.",
+      "nordic_live.txt",
+      "text/plain",
+    );
+    assert.equal(t3LiveIngest.status, 200);
+    assert.equal(t3LiveIngest.json.status, "EXECUTED");
+    assert.equal(t3LiveIngest.json.served_for_persona_id, "tier_3_hq");
+
+    const t3DocQuery = await postJson(`${uiUrl}/api/odin/query`, {
+      persona_id: "tier_3_hq",
+      query: "What is the Nordic Cold-Chain rebate minimum document clause?",
+      shadow_mode: true,
+    });
+    assert.equal(t3DocQuery.status, 200);
+    assert.ok(t3DocQuery.json.citations.some((c) => c.id === `${bffDocPrefix}-C001`));
+    assert.ok(t3DocQuery.json.answer.includes("8800"));
+
+    const t1DocQuery = await postJson(`${uiUrl}/api/odin/query`, {
+      persona_id: "tier_1_north",
+      query: "What is the Nordic Cold-Chain rebate minimum document clause?",
+      shadow_mode: true,
+    });
+    assert.equal(t1DocQuery.json.citations.some((c) => c.id === `${bffDocPrefix}-C001`), false);
   } finally {
     killProcTree(uiProc);
     killProcTree(agentProc);

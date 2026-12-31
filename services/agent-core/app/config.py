@@ -23,9 +23,11 @@ AGENT_ENV_PATH = AGENT_CORE_ROOT / ".env"
 ROOT_ENV_PATH = REPO_ROOT / ".env"
 
 MAX_REQUEST_BODY_BYTES = 65_536
+DEFAULT_MAX_UPLOAD_BYTES = 5_242_880
 _KID_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 LlmProviderName = Literal["deterministic", "gemini", "local_openai"]
+EmbeddingProviderName = Literal["deterministic", "gemini", "local_openai"]
 
 # Keys forbidden inside services/agent-core/.env (zero private key or direct DB boundary).
 _FORBIDDEN_AGENT_ENV_KEYS = (
@@ -142,6 +144,9 @@ class AgentCoreConfig:
     cb_failure_threshold: int = 3
     cb_reset_seconds: float = 30.0
     max_request_body_bytes: int = MAX_REQUEST_BODY_BYTES
+    embedding_provider: EmbeddingProviderName = "deterministic"
+    embedding_model: str = "deterministic-384-v1"
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
 
 
 def load_agent_core_config(
@@ -325,6 +330,51 @@ def load_agent_core_config(
         lookup("ODIN_LLM_CB_RESET_SECONDS"), 30.0, "ODIN_LLM_CB_RESET_SECONDS", minimum=0.1
     )
 
+    raw_embedding_provider = (
+        _first_non_empty(
+            overrides.get("ODIN_EMBEDDING_PROVIDER"),
+            proc_env.get("ODIN_EMBEDDING_PROVIDER"),
+            agent_env.get("ODIN_EMBEDDING_PROVIDER"),
+            overrides.get("EMBEDDING_PROVIDER"),
+            agent_env.get("EMBEDDING_PROVIDER"),
+        )
+        or "deterministic"
+    ).lower()
+
+    if raw_embedding_provider not in ("deterministic", "gemini", "local_openai"):
+        raise AgentCoreConfigError(
+            f"FAIL_CLOSED: unsupported ODIN_EMBEDDING_PROVIDER '{raw_embedding_provider}'"
+        )
+    embedding_provider: EmbeddingProviderName = raw_embedding_provider  # type: ignore[assignment]
+
+    if embedding_provider == "gemini":
+        default_embedding_model = "gemini-embedding-001"
+        if not llm_api_key:
+            raise AgentCoreConfigError(
+                "FAIL_CLOSED: ODIN_LLM_API_KEY/LLM_API_KEY/GEMINI_API_KEY required for gemini embeddings"
+            )
+    elif embedding_provider == "local_openai":
+        default_embedding_model = "nomic-embed-text"
+        if not local_openai_base_url:
+            raise AgentCoreConfigError(
+                "FAIL_CLOSED: ODIN_LOCAL_OPENAI_BASE_URL required for local_openai embeddings"
+            )
+    else:
+        default_embedding_model = "deterministic-384-v1"
+
+    embedding_model = (
+        _first_non_empty(
+            lookup("ODIN_EMBEDDING_MODEL"),
+            lookup("EMBEDDING_MODEL"),
+        )
+        or default_embedding_model
+    )
+    max_upload_bytes = _parse_positive_int(
+        lookup("ODIN_MAX_UPLOAD_BYTES"),
+        DEFAULT_MAX_UPLOAD_BYTES,
+        "ODIN_MAX_UPLOAD_BYTES",
+    )
+
     return AgentCoreConfig(
         host=host,
         port=port,
@@ -345,4 +395,7 @@ def load_agent_core_config(
         http_timeout_seconds=http_timeout_seconds,
         cb_failure_threshold=cb_failure_threshold,
         cb_reset_seconds=cb_reset_seconds,
+        embedding_provider=embedding_provider,
+        embedding_model=embedding_model,
+        max_upload_bytes=max_upload_bytes,
     )

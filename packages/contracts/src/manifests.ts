@@ -43,6 +43,21 @@ export const TOOL_MANIFESTS: Readonly<Record<KnownToolName, ToolManifest>> = Obj
     hitl_approver_min_tier: null,
     description: "Pre-filtered SOP, policy, and memo retrieval scoped by (tenant_id, tier, branch_id).",
   }),
+  "erp.docs.ingest": Object.freeze({
+    tool_name: "erp.docs.ingest",
+    version: "1.0.0",
+    risk_class: 1,
+    min_tier: 2,
+    classification: "branch_confidential",
+    branch_scope: "single_branch",
+    requires_idempotency_key: true,
+    supports_rollback: true,
+    supports_shadow_mode: true,
+    requires_hitl: false,
+    hitl_approver_min_tier: null,
+    description:
+      "Reversible branch-scoped document chunk and 384-d embedding ingestion with anti-escalation tier ceiling, idempotency, rollback, and Shadow Mode diff.",
+  }),
   "erp.inventory.adjust_stock": Object.freeze({
     tool_name: "erp.inventory.adjust_stock",
     version: "1.0.0",

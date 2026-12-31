@@ -42,6 +42,24 @@ export interface ErpDocumentRow {
   readonly similarity_score: number | null;
 }
 
+export interface IngestedDocumentChunkInput {
+  readonly doc_code: string;
+  readonly title: string;
+  readonly content: string;
+  readonly embedding: readonly number[];
+}
+
+export interface IngestedDocumentRecord {
+  readonly id: string;
+  readonly tenant_id: string;
+  readonly branch_id: string;
+  readonly doc_code: string;
+  readonly title: string;
+  readonly required_tier: number;
+  readonly classification: string;
+  readonly created_at: string;
+}
+
 export interface IdempotencyLedgerRow {
   readonly id: string;
   readonly tenant_id: string;
@@ -443,6 +461,98 @@ export async function searchErpDocumentsPreFiltered(
         ? null
         : Number(raw.similarity_score),
   }));
+}
+
+export async function findExistingDocCodes(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly docCodes: readonly string[];
+  },
+): Promise<string[]> {
+  if (params.docCodes.length === 0) {
+    return [];
+  }
+  const { rows } = await client.query<{ doc_code: string }>(
+    `SELECT doc_code
+       FROM erp_documents
+      WHERE tenant_id = $1
+        AND branch_id = $2
+        AND doc_code = ANY($3::text[])
+      ORDER BY doc_code ASC`,
+    [params.tenantId, params.branchId, [...params.docCodes]],
+  );
+  return rows.map((r) => String(r.doc_code));
+}
+
+export async function insertErpDocumentChunks(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly requiredTier: 1 | 2 | 3;
+    readonly classification: "operational" | "branch_confidential" | "hq_restricted";
+    readonly chunks: readonly IngestedDocumentChunkInput[];
+  },
+): Promise<IngestedDocumentRecord[]> {
+  const inserted: IngestedDocumentRecord[] = [];
+  for (const chunk of params.chunks) {
+    const embeddingLiteral = `[${chunk.embedding.join(",")}]`;
+    const { rows } = await client.query<Record<string, unknown>>(
+      `INSERT INTO erp_documents (
+         tenant_id, branch_id, doc_code, title, content, required_tier, classification, embedding
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::vector(384))
+       RETURNING id, tenant_id, branch_id, doc_code, title, required_tier, classification, created_at`,
+      [
+        params.tenantId,
+        params.branchId,
+        chunk.doc_code,
+        chunk.title,
+        chunk.content,
+        params.requiredTier,
+        params.classification,
+        embeddingLiteral,
+      ],
+    );
+    const row = rows[0];
+    if (!row) {
+      throw new Error(`FAIL_CLOSED: insert into erp_documents returned no row for '${chunk.doc_code}'`);
+    }
+    inserted.push({
+      id: String(row.id),
+      tenant_id: String(row.tenant_id),
+      branch_id: String(row.branch_id),
+      doc_code: String(row.doc_code),
+      title: String(row.title),
+      required_tier: Number(row.required_tier),
+      classification: String(row.classification),
+      created_at: normalizeIsoTimestamp(row.created_at),
+    });
+  }
+  return inserted;
+}
+
+export async function deleteErpDocumentsByCodes(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly docCodes: readonly string[];
+  },
+): Promise<string[]> {
+  if (params.docCodes.length === 0) {
+    return [];
+  }
+  const { rows } = await client.query<{ doc_code: string }>(
+    `DELETE FROM erp_documents
+      WHERE tenant_id = $1
+        AND branch_id = $2
+        AND doc_code = ANY($3::text[])
+      RETURNING doc_code`,
+    [params.tenantId, params.branchId, [...params.docCodes]],
+  );
+  return rows.map((r) => String(r.doc_code));
 }
 
 export async function getIdempotencyEntryForUpdate(

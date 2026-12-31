@@ -1,8 +1,11 @@
 import type { PoolClient } from "pg";
 import { RiskGateError } from "../risk-gate/errors.js";
 import {
+  deleteErpDocumentsByCodes,
+  findExistingDocCodes,
   getIdempotencyEntryForUpdate,
   getInventoryForUpdate,
+  insertErpDocumentChunks,
   insertIdempotencyEntry,
   lookupInventory,
   markIdempotencyRolledBack,
@@ -14,6 +17,8 @@ import {
 } from "../store/erp-repository.js";
 import type {
   AdjustStockArgs,
+  DocsIngestRollbackArgs,
+  DocsIngestUploadArgs,
   DocsSearchArgs,
   InventoryLookupArgs,
   PricingOverrideArgs,
@@ -496,4 +501,276 @@ export async function handleTransferInterbranchLive(
   };
 
   return { preImage, postImage };
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  return (
+    err !== null &&
+    typeof err === "object" &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "23505"
+  );
+}
+
+export async function handleDocsIngestLive(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly actorTier: 2 | 3;
+    readonly idempotencyKey: string;
+    readonly requestHash: string;
+    readonly args: DocsIngestUploadArgs;
+  },
+): Promise<{
+  readonly preImage: Record<string, unknown>;
+  readonly postImage: Record<string, unknown>;
+  readonly result: Record<string, unknown>;
+}> {
+  if (params.args.required_tier > params.actorTier) {
+    throw new RiskGateError({
+      statusCode: 403,
+      errorCode: "DENY_TIER_INSUFFICIENT",
+      message: `Tier ${params.actorTier} principal cannot ingest document with required_tier=${params.args.required_tier} (${params.args.classification}).`,
+      auditEventType: "SECURITY_VIOLATION",
+      auditVerdict: "DENY",
+      toolName: "erp.docs.ingest",
+      riskClass: 1,
+    });
+  }
+
+  const requestedCodes = params.args.chunks.map((c) => c.doc_code);
+  const existing = await findExistingDocCodes(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    docCodes: requestedCodes,
+  });
+  if (existing.length > 0) {
+    throw new RiskGateError({
+      statusCode: 409,
+      errorCode: "DOC_CODE_CONFLICT",
+      message: `Document doc_code(s) already exist in branch '${params.branchId}': ${existing.join(", ")}`,
+      auditEventType: "TOOL_EXECUTION",
+      auditVerdict: "DENY",
+      toolName: "erp.docs.ingest",
+      riskClass: 1,
+    });
+  }
+
+  let inserted;
+  try {
+    inserted = await insertErpDocumentChunks(client, {
+      tenantId: params.tenantId,
+      branchId: params.branchId,
+      requiredTier: params.args.required_tier,
+      classification: params.args.classification,
+      chunks: params.args.chunks,
+    });
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      throw new RiskGateError({
+        statusCode: 409,
+        errorCode: "DOC_CODE_CONFLICT",
+        message: `Document doc_code collision in branch '${params.branchId}'; overwrite forbidden.`,
+        auditEventType: "TOOL_EXECUTION",
+        auditVerdict: "DENY",
+        toolName: "erp.docs.ingest",
+        riskClass: 1,
+      });
+    }
+    throw err;
+  }
+
+  const preImage: Record<string, unknown> = {
+    tenant_id: params.tenantId,
+    branch_id: params.branchId,
+    doc_code_prefix: params.args.doc_code_prefix,
+    existing_doc_codes: [],
+  };
+
+  const insertedCodes = inserted.map((r) => r.doc_code);
+  const postImage: Record<string, unknown> = {
+    tenant_id: params.tenantId,
+    branch_id: params.branchId,
+    doc_code_prefix: params.args.doc_code_prefix,
+    source_filename: params.args.source_filename,
+    file_type: params.args.file_type,
+    required_tier: params.args.required_tier,
+    classification: params.args.classification,
+    chunk_count: inserted.length,
+    inserted_doc_codes: insertedCodes,
+    inserted_ids: inserted.map((r) => r.id),
+    injection_flagged_chunks: params.args.chunks
+      .filter((c) => c.injection_flagged)
+      .map((c) => c.doc_code),
+    reason: params.args.reason,
+  };
+
+  await insertIdempotencyEntry(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    idempotencyKey: params.idempotencyKey,
+    toolName: "erp.docs.ingest",
+    requestHash: params.requestHash,
+    status: "APPLIED",
+    preImage,
+    postImage,
+    requiredTier: params.actorTier,
+  });
+
+  return {
+    preImage,
+    postImage,
+    result: {
+      simulated: false,
+      replayed: false,
+      idempotency_key: params.idempotencyKey,
+      pre_image: preImage,
+      post_image: postImage,
+      inserted_doc_codes: insertedCodes,
+      chunk_count: inserted.length,
+    },
+  };
+}
+
+export async function handleDocsIngestRollbackLive(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly actorTier: 2 | 3;
+    readonly idempotencyKey: string;
+    readonly requestHash: string;
+    readonly args: DocsIngestRollbackArgs;
+  },
+): Promise<{
+  readonly preImage: Record<string, unknown>;
+  readonly postImage: Record<string, unknown>;
+  readonly result: Record<string, unknown>;
+}> {
+  const targetLedger = await getIdempotencyEntryForUpdate(client, {
+    tenantId: params.tenantId,
+    toolName: "erp.docs.ingest",
+    idempotencyKey: params.args.target_idempotency_key,
+  });
+  if (!targetLedger) {
+    throw new RiskGateError({
+      statusCode: 404,
+      errorCode: "ROLLBACK_TARGET_NOT_FOUND",
+      message: `No erp.docs.ingest entry found for idempotency_key '${params.args.target_idempotency_key}'.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "ERROR",
+      toolName: "erp.docs.ingest",
+      riskClass: 1,
+    });
+  }
+
+  if (targetLedger.branch_id !== params.branchId) {
+    throw new RiskGateError({
+      statusCode: 403,
+      errorCode: "DENY_CROSS_BRANCH",
+      message: `Target ingestion belongs to branch '${targetLedger.branch_id}', not '${params.branchId}'.`,
+      auditEventType: "SECURITY_VIOLATION",
+      auditVerdict: "DENY",
+      toolName: "erp.docs.ingest",
+      riskClass: 1,
+    });
+  }
+
+  if (targetLedger.status !== "APPLIED") {
+    throw new RiskGateError({
+      statusCode: 409,
+      errorCode: "ALREADY_ROLLED_BACK",
+      message: `Target ingestion '${params.args.target_idempotency_key}' has status '${targetLedger.status}' and cannot be rolled back again.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "DENY",
+      toolName: "erp.docs.ingest",
+      riskClass: 1,
+    });
+  }
+
+  const reqTier = Number(targetLedger.post_image?.required_tier ?? 2);
+  if (reqTier > params.actorTier) {
+    throw new RiskGateError({
+      statusCode: 403,
+      errorCode: "DENY_TIER_INSUFFICIENT",
+      message: `Tier ${params.actorTier} cannot roll back Tier ${reqTier} document ingestion.`,
+      auditEventType: "SECURITY_VIOLATION",
+      auditVerdict: "DENY",
+      toolName: "erp.docs.ingest",
+      riskClass: 1,
+    });
+  }
+
+  const rawCodes = targetLedger.post_image?.inserted_doc_codes;
+  const docCodes = Array.isArray(rawCodes) ? rawCodes.map(String) : [];
+  if (docCodes.length === 0) {
+    throw new RiskGateError({
+      statusCode: 409,
+      errorCode: "CORRUPT_LEDGER_IMAGE",
+      message: "Target idempotency_ledger row lacks inserted_doc_codes.",
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "ERROR",
+      toolName: "erp.docs.ingest",
+      riskClass: 1,
+    });
+  }
+
+  const deletedCodes = await deleteErpDocumentsByCodes(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    docCodes,
+  });
+  if (deletedCodes.length !== docCodes.length) {
+    throw new RiskGateError({
+      statusCode: 409,
+      errorCode: "ROLLBACK_DOC_DRIFT",
+      message: `Live erp_documents count drifted: expected ${docCodes.length} chunks, deleted ${deletedCodes.length}.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "DENY",
+      toolName: "erp.docs.ingest",
+      riskClass: 1,
+    });
+  }
+
+  await markIdempotencyRolledBack(client, targetLedger.id);
+
+  const preImage: Record<string, unknown> = {
+    branch_id: params.branchId,
+    doc_codes: docCodes,
+    target_idempotency_key: params.args.target_idempotency_key,
+  };
+  const postImage: Record<string, unknown> = {
+    branch_id: params.branchId,
+    deleted_doc_codes: deletedCodes,
+    restored_from_idempotency_key: params.args.target_idempotency_key,
+    reason: params.args.reason,
+  };
+
+  await insertIdempotencyEntry(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    idempotencyKey: params.idempotencyKey,
+    toolName: "erp.docs.ingest",
+    requestHash: params.requestHash,
+    status: "APPLIED",
+    preImage,
+    postImage,
+    requiredTier: params.actorTier,
+  });
+
+  return {
+    preImage,
+    postImage,
+    result: {
+      simulated: false,
+      replayed: false,
+      rolled_back: true,
+      target_idempotency_key: params.args.target_idempotency_key,
+      idempotency_key: params.idempotencyKey,
+      deleted_doc_codes: deletedCodes,
+      pre_image: preImage,
+      post_image: postImage,
+    },
+  };
 }

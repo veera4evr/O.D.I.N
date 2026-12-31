@@ -10,8 +10,10 @@ import {
 import type {
   AgentQueryResponse,
   AuditLogsResponse,
+  DocumentsIngestResponse,
   HitlApprovalsResponse,
   HitlResumeResponse,
+  LlmTelemetry,
   PersonaId,
   RollbackResponse,
   ServicesHealthResponse,
@@ -128,6 +130,7 @@ export function OdinShell() {
   const [workspaceLoading, setWorkspaceLoading] = useState(true);
 
   const [lastQueryResult, setLastQueryResult] = useState<AgentQueryResponse | null>(null);
+  const [lastIngestResult, setLastIngestResult] = useState<DocumentsIngestResponse | null>(null);
   const [shadowDiff, setShadowDiff] = useState<Record<string, unknown> | null>(null);
   const [shadowSourceLabel, setShadowSourceLabel] = useState<string | null>(null);
 
@@ -410,6 +413,7 @@ export function OdinShell() {
     setAuditData(null);
     setAuditLoading(true);
     setLastQueryResult(null);
+    setLastIngestResult(null);
     setShadowDiff(null);
     setShadowSourceLabel(null);
   };
@@ -463,6 +467,17 @@ export function OdinShell() {
     void refreshAudit(current.personaId, auditEventTypeFilter, auditVerdictFilter);
   };
 
+  const handleIngestCompleted = (res: DocumentsIngestResponse, sourcePersonaId: PersonaId) => {
+    const current = latestIdentityRef.current;
+    if (sourcePersonaId !== current.personaId) return;
+    setLastIngestResult(res);
+    if (res.shadow_diff) {
+      setShadowDiff(res.shadow_diff);
+      setShadowSourceLabel(`Docs Ingest (${res.status})`);
+    }
+    void refreshAudit(current.personaId, auditEventTypeFilter, auditVerdictFilter);
+  };
+
   const handleRollbackCompleted = (res: RollbackResponse, sourcePersonaId: PersonaId) => {
     const current = latestIdentityRef.current;
     if (sourcePersonaId !== current.personaId) return;
@@ -498,6 +513,18 @@ export function OdinShell() {
   const safeApprovalsResponse = selectSafePayload(approvalsResponse, activePersona);
   const safeAuditData = selectSafePayload(auditData, activePersona);
   const tenantShadowMode = safeWorkspace ? safeWorkspace.tenant_shadow_mode : null;
+  const agentDetail = health?.services?.agent_core?.detail;
+  const llmTelemetry: LlmTelemetry | null =
+    agentDetail && typeof agentDetail.llm_provider === "string"
+      ? {
+          llm_provider: String(agentDetail.llm_provider),
+          planner_model: String(agentDetail.planner_model ?? "deterministic-planner-v1"),
+          verifier_model: String(agentDetail.verifier_model ?? "deterministic-verifier-v1"),
+          embedding_provider: String(agentDetail.embedding_provider ?? "deterministic"),
+          embedding_model: String(agentDetail.embedding_model ?? "deterministic-384-v1"),
+          circuit_breaker_state: String(agentDetail.circuit_breaker_state ?? "CLOSED"),
+        }
+      : null;
 
   return (
     <div className="min-h-screen text-slate-100">
@@ -541,7 +568,9 @@ export function OdinShell() {
             onChangeTab={setActiveTab}
             activePersona={activePersona}
             tenantShadowMode={tenantShadowMode}
+            llmTelemetry={llmTelemetry}
             lastQueryResult={lastQueryResult}
+            lastIngestResult={lastIngestResult}
             shadowDiff={shadowDiff}
             shadowSourceLabel={shadowSourceLabel}
             approvals={safeApprovalsResponse ? safeApprovalsResponse.approvals : null}
@@ -555,6 +584,7 @@ export function OdinShell() {
             onChangeAuditEventTypeFilter={handleChangeAuditEventTypeFilter}
             onChangeAuditVerdictFilter={handleChangeAuditVerdictFilter}
             onQueryCompleted={handleQueryCompleted}
+            onIngestCompleted={handleIngestCompleted}
             onRollbackCompleted={handleRollbackCompleted}
             onShadowModeChanged={handleShadowModeChanged}
             onRefreshHitl={() => void refreshHitl(personaId, hitlStatusFilter)}

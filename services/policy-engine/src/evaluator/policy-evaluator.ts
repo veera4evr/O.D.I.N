@@ -403,6 +403,13 @@ export function evaluatePolicyRequest(
     }
   }
 
+  if (manifest.tool_name === "erp.docs.ingest" && principalTier < manifest.min_tier) {
+    return failDeny(
+      "DENY_TIER_INSUFFICIENT",
+      `Tier ${principalTier} principal '${principal.sub}' lacks minimum Tier ${manifest.min_tier} required for '${manifest.tool_name}'.`,
+    );
+  }
+
   if (principalTier === 1 && manifest.risk_class > 0) {
     return failDeny(
       "DENY_RISK_CLASS_EXCEEDED",

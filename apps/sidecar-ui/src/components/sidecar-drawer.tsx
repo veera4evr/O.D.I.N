@@ -1,21 +1,24 @@
 "use client";
 
-import { Bot, Clock, Eye, Maximize2, Minimize2, ShieldCheck } from "lucide-react";
+import { Bot, Clock, Eye, FileUp, Maximize2, Minimize2, ShieldCheck } from "lucide-react";
 import type {
   AgentQueryResponse,
   AuditLogsResponse,
+  DocumentsIngestResponse,
   HitlApprovalRow,
   HitlResumeResponse,
+  LlmTelemetry,
   PersonaId,
   PersonaPreset,
   RollbackResponse,
 } from "@/lib/types";
 import { AuditInspectorPanel } from "./audit-inspector-panel";
 import { CopilotPanel } from "./copilot-panel";
+import { DocumentsIngestPanel } from "./documents-ingest-panel";
 import { HitlQueuePanel } from "./hitl-queue-panel";
 import { ShadowDiffPanel } from "./shadow-diff-panel";
 
-export type SidecarTab = "copilot" | "shadow" | "hitl" | "audit";
+export type SidecarTab = "copilot" | "documents" | "shadow" | "hitl" | "audit";
 
 interface SidecarDrawerProps {
   readonly open: boolean;
@@ -25,7 +28,9 @@ interface SidecarDrawerProps {
   readonly onChangeTab: (tab: SidecarTab) => void;
   readonly activePersona: PersonaPreset;
   readonly tenantShadowMode: boolean | null;
+  readonly llmTelemetry: LlmTelemetry | null;
   readonly lastQueryResult: AgentQueryResponse | null;
+  readonly lastIngestResult: DocumentsIngestResponse | null;
   readonly shadowDiff: Record<string, unknown> | null;
   readonly shadowSourceLabel: string | null;
   readonly approvals: HitlApprovalRow[] | null;
@@ -39,6 +44,7 @@ interface SidecarDrawerProps {
   readonly onChangeAuditEventTypeFilter: (val: string) => void;
   readonly onChangeAuditVerdictFilter: (val: string) => void;
   readonly onQueryCompleted: (res: AgentQueryResponse, sourcePersonaId: PersonaId) => void;
+  readonly onIngestCompleted: (res: DocumentsIngestResponse, sourcePersonaId: PersonaId) => void;
   readonly onRollbackCompleted: (res: RollbackResponse, sourcePersonaId: PersonaId) => void;
   readonly onShadowModeChanged: (sourcePersonaId: PersonaId) => void;
   readonly onRefreshHitl: () => void;
@@ -61,20 +67,35 @@ export function SidecarDrawer(props: SidecarDrawerProps) {
     readonly badge?: string;
   }> = [
     { id: "copilot", label: "Copilot", icon: Bot },
+    { id: "documents", label: "Docs", icon: FileUp },
     {
       id: "shadow",
-      label: "Shadow Diff",
+      label: "Shadow",
       icon: Eye,
       ...(props.shadowDiff ? { badge: "DIFF" } : {}),
     },
     {
       id: "hitl",
-      label: "HITL Gate",
+      label: "HITL",
       icon: Clock,
       ...(pendingCount > 0 ? { badge: String(pendingCount) } : {}),
     },
-    { id: "audit", label: "WORM Audit", icon: ShieldCheck },
+    { id: "audit", label: "Audit", icon: ShieldCheck },
   ];
+
+  const llmBadgeLabel = (() => {
+    const provider = props.llmTelemetry?.llm_provider?.toLowerCase();
+    if (provider === "gemini") return "GEMINI LIVE";
+    if (provider === "local_openai") return "LOCAL OLLAMA";
+    return "DETERMINISTIC";
+  })();
+
+  const llmBadgeTone =
+    props.llmTelemetry?.llm_provider === "gemini"
+      ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+      : props.llmTelemetry?.llm_provider === "local_openai"
+        ? "border-violet-400/40 bg-violet-500/15 text-violet-200"
+        : "border-cyan-400/35 bg-cyan-500/15 text-cyan-200";
 
   return (
     <aside
@@ -86,7 +107,7 @@ export function SidecarDrawer(props: SidecarDrawerProps) {
       }`}
     >
       {/* Sidecar Overlay Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
         <div className="flex items-center gap-2">
           <span className="h-2.5 w-2.5 rounded-full bg-cyan-400 shadow-[0_0_12px_rgba(34,211,238,0.95)]" />
           <div>
@@ -99,18 +120,33 @@ export function SidecarDrawer(props: SidecarDrawerProps) {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={props.onToggleExpand}
-          title={props.expanded ? "Standard drawer width" : "Expand drawer width"}
-          className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:border-cyan-400/40 hover:text-white"
-        >
-          {props.expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-        </button>
+        <div className="flex items-center gap-2">
+          <span
+            data-testid="llm-provider-pill"
+            title={
+              props.llmTelemetry
+                ? `Planner: ${props.llmTelemetry.planner_model} | Verifier: ${props.llmTelemetry.verifier_model} | Embeddings: ${props.llmTelemetry.embedding_provider} (${props.llmTelemetry.embedding_model})`
+                : "Checking agent-core telemetry"
+            }
+            className={`rounded-full border px-2 py-0.5 font-mono text-[9px] font-semibold tracking-wide ${llmBadgeTone}`}
+          >
+            {llmBadgeLabel}
+            {props.llmTelemetry?.planner_model ? ` · ${props.llmTelemetry.planner_model}` : ""}
+          </span>
+
+          <button
+            type="button"
+            onClick={props.onToggleExpand}
+            title={props.expanded ? "Standard drawer width" : "Expand drawer width"}
+            className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:border-cyan-400/40 hover:text-white"
+          >
+            {props.expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          </button>
+        </div>
       </div>
 
       {/* Bento Tab Strip */}
-      <div className="grid grid-cols-4 gap-1 border-b border-white/10 bg-slate-950/45 p-1.5">
+      <div className="grid grid-cols-5 gap-1 border-b border-white/10 bg-slate-950/45 p-1.5">
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const active = props.activeTab === tab.id;
@@ -150,6 +186,17 @@ export function SidecarDrawer(props: SidecarDrawerProps) {
             onRollbackCompleted={props.onRollbackCompleted}
             onOpenShadowTab={() => props.onChangeTab("shadow")}
             onOpenHitlTab={() => props.onChangeTab("hitl")}
+          />
+        )}
+
+        {props.activeTab === "documents" && (
+          <DocumentsIngestPanel
+            key={props.activePersona.id}
+            activePersona={props.activePersona}
+            tenantShadowMode={props.tenantShadowMode}
+            lastIngestResult={props.lastIngestResult}
+            onIngestCompleted={props.onIngestCompleted}
+            onInspectDiff={props.onInspectDiff}
           />
         )}
 

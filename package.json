@@ -22,7 +22,8 @@
     "db:seed": "node infra/db/scripts/db.mjs seed",
     "db:verify-rls": "node infra/db/scripts/db.mjs verify-rls",
     "db:verify-audit-chain": "node infra/db/scripts/db.mjs verify-audit-chain",
-    "test:red-team": "node tests/red-team/run-red-team.mjs"
+    "test:red-team": "node tests/red-team/run-red-team.mjs",
+    "test:live-ai": "node scripts/test-live-ai.mjs"
   },
   "dependencies": {
     "pg": "^8.13.3"

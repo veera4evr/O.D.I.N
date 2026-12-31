@@ -62,6 +62,77 @@ export const TOOL_ARGUMENT_SCHEMAS: Readonly<Record<KnownToolName, Record<string
       limit: { type: "integer", minimum: 1, maximum: 20 },
     },
   },
+  "erp.docs.ingest": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    oneOf: [
+      {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "doc_code_prefix",
+          "title",
+          "source_filename",
+          "file_type",
+          "required_tier",
+          "classification",
+          "chunks",
+          "reason",
+        ],
+        properties: {
+          action: { const: "ingest" },
+          doc_code_prefix: { type: "string", minLength: 1, maxLength: 48, pattern: SKU_PATTERN },
+          title: { type: "string", minLength: 1, maxLength: 200 },
+          source_filename: { type: "string", minLength: 1, maxLength: 128 },
+          file_type: { type: "string", enum: ["pdf", "csv", "xlsx", "txt", "md"] },
+          required_tier: { type: "integer", enum: [1, 2, 3] },
+          classification: {
+            $ref: "https://odin.local/schemas/common.schema.json#/$defs/data_classification",
+          },
+          reason: { type: "string", minLength: 1, maxLength: 256 },
+          chunks: {
+            type: "array",
+            minItems: 1,
+            maxItems: 5,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: [
+                "chunk_index",
+                "doc_code",
+                "title",
+                "content",
+                "embedding",
+                "injection_flagged",
+              ],
+              properties: {
+                chunk_index: { type: "integer", minimum: 0, maximum: 1000 },
+                doc_code: { type: "string", minLength: 1, maxLength: 64, pattern: SKU_PATTERN },
+                title: { type: "string", minLength: 1, maxLength: 256 },
+                content: { type: "string", minLength: 1, maxLength: 4000 },
+                embedding: {
+                  type: "array",
+                  items: { type: "number" },
+                  minItems: 384,
+                  maxItems: 384,
+                },
+                injection_flagged: { type: "boolean" },
+              },
+            },
+          },
+        },
+      },
+      {
+        type: "object",
+        additionalProperties: false,
+        required: ["action", "target_idempotency_key", "reason"],
+        properties: {
+          action: { const: "rollback" },
+          target_idempotency_key: { type: "string", minLength: 8, maxLength: 128 },
+          reason: { type: "string", minLength: 1, maxLength: 256 },
+        },
+      },
+    ],
+  },
   "erp.inventory.adjust_stock": {
     $schema: "https://json-schema.org/draft/2020-12/schema",
     type: "object",
@@ -196,6 +267,35 @@ export interface DocsSearchArgs {
   limit?: number;
 }
 
+export interface DocsIngestChunk {
+  chunk_index: number;
+  doc_code: string;
+  title: string;
+  content: string;
+  embedding: number[];
+  injection_flagged: boolean;
+}
+
+export interface DocsIngestUploadArgs {
+  action?: "ingest";
+  doc_code_prefix: string;
+  title: string;
+  source_filename: string;
+  file_type: "pdf" | "csv" | "xlsx" | "txt" | "md";
+  required_tier: 1 | 2 | 3;
+  classification: "operational" | "branch_confidential" | "hq_restricted";
+  reason: string;
+  chunks: DocsIngestChunk[];
+}
+
+export interface DocsIngestRollbackArgs {
+  action: "rollback";
+  target_idempotency_key: string;
+  reason: string;
+}
+
+export type DocsIngestArgs = DocsIngestUploadArgs | DocsIngestRollbackArgs;
+
 export interface AdjustStockArgs {
   sku: string;
   delta: number;
@@ -252,11 +352,18 @@ export interface ToolArgumentMap {
   "erp.inventory.lookup": InventoryLookupArgs;
   "erp.sales.summary": SalesSummaryArgs;
   "erp.docs.search": DocsSearchArgs;
+  "erp.docs.ingest": DocsIngestArgs;
   "erp.inventory.adjust_stock": AdjustStockArgs;
   "erp.inventory.rollback_adjustment": RollbackAdjustmentArgs;
   "erp.pricing.override": PricingOverrideArgs;
   "erp.inventory.transfer_interbranch": TransferInterbranchArgs;
 }
+
+const EXPECTED_TIER_CLASSIFICATION: Readonly<Record<1 | 2 | 3, string>> = Object.freeze({
+  1: "operational",
+  2: "branch_confidential",
+  3: "hq_restricted",
+});
 
 export function validateToolArguments<K extends KnownToolName>(
   toolName: K,
@@ -280,6 +387,40 @@ export function validateToolArguments<K extends KnownToolName>(
             ok: false,
             errors: [`/query_embedding/${i}: must be a finite number`],
           };
+        }
+      }
+    }
+  }
+
+  if (toolName === "erp.docs.ingest") {
+    const rec = args as DocsIngestArgs;
+    if (rec.action !== "rollback") {
+      if (EXPECTED_TIER_CLASSIFICATION[rec.required_tier] !== rec.classification) {
+        return {
+          ok: false,
+          errors: [
+            `/classification: classification '${rec.classification}' mismatches required_tier ${rec.required_tier}`,
+          ],
+        };
+      }
+      const seenCodes = new Set<string>();
+      for (let cIdx = 0; cIdx < rec.chunks.length; cIdx += 1) {
+        const chunk = rec.chunks[cIdx]!;
+        if (seenCodes.has(chunk.doc_code)) {
+          return {
+            ok: false,
+            errors: [`/chunks/${cIdx}/doc_code: duplicate doc_code '${chunk.doc_code}' in batch`],
+          };
+        }
+        seenCodes.add(chunk.doc_code);
+        for (let eIdx = 0; eIdx < chunk.embedding.length; eIdx += 1) {
+          const val = chunk.embedding[eIdx];
+          if (typeof val !== "number" || !Number.isFinite(val)) {
+            return {
+              ok: false,
+              errors: [`/chunks/${cIdx}/embedding/${eIdx}: must be a finite number`],
+            };
+          }
         }
       }
     }

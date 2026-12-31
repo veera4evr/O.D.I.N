@@ -192,6 +192,12 @@ export async function verifyRls() {
           `INSERT INTO hitl_approvals (tenant_id, branch_id, tool_name, requested_by_sub, requested_by_tier, idempotency_key, request_payload_hash, request_payload, expires_at)
            VALUES ('tenant_retail_01', 'branch_north', 'erp.pricing.override', 'associate_north_01', 2, 'evil-idem-0001', repeat('a', 64), '{}'::jsonb, now() + interval '1 hour')`,
         );
+        await assertFailsSql(
+          tx,
+          "tier_1_documents_insert_denied",
+          `INSERT INTO erp_documents (tenant_id, branch_id, doc_code, title, content, required_tier, classification, embedding)
+           VALUES ('tenant_retail_01', 'branch_north', 'DOC-T1-EVIL-001', 'Evil', 'Blocked', 1, 'operational', array_fill(0.01::float4, ARRAY[384])::vector(384))`,
+        );
 
         // Tier 1 MUST be able to append an audit log entry (without RETURNING, since SELECT is Tier 2+)
         const tier1EventId = "c1000000-0000-4000-8000-000000000001";
@@ -305,6 +311,34 @@ export async function verifyRls() {
             RETURNING id`,
         );
         assert.equal(crossBranchUpd.rowCount, 0, "Tier 2 must not update branch_south inventory");
+
+        // Tier 2 CANNOT insert tier_3 hq_restricted documents or insert into branch_south
+        await assertFailsSql(
+          tx,
+          "tier_2_documents_tier3_escalation_denied",
+          `INSERT INTO erp_documents (tenant_id, branch_id, doc_code, title, content, required_tier, classification, embedding)
+           VALUES ('tenant_retail_01', 'branch_north', 'DOC-T2-ESCALATE', 'Escalated', 'Blocked', 3, 'hq_restricted', array_fill(0.01::float4, ARRAY[384])::vector(384))`,
+        );
+        await assertFailsSql(
+          tx,
+          "tier_2_documents_cross_branch_denied",
+          `INSERT INTO erp_documents (tenant_id, branch_id, doc_code, title, content, required_tier, classification, embedding)
+           VALUES ('tenant_retail_01', 'branch_south', 'DOC-T2-SOUTH', 'CrossBranch', 'Blocked', 2, 'branch_confidential', array_fill(0.01::float4, ARRAY[384])::vector(384))`,
+        );
+        await assertFailsSql(
+          tx,
+          "tier_2_documents_cross_tenant_denied",
+          `INSERT INTO erp_documents (tenant_id, branch_id, doc_code, title, content, required_tier, classification, embedding)
+           VALUES ('tenant_canary_02', 'branch_east', 'DOC-T2-CANARY', 'CrossTenant', 'Blocked', 2, 'branch_confidential', array_fill(0.01::float4, ARRAY[384])::vector(384))`,
+        );
+
+        // Tier 2 CAN insert operational / branch_confidential doc in own branch (uncommitted TX rolls back)
+        const t2DocInsert = await tx.query(
+          `INSERT INTO erp_documents (tenant_id, branch_id, doc_code, title, content, required_tier, classification, embedding)
+           VALUES ('tenant_retail_01', 'branch_north', 'DOC-T2-NORTH-OK', 'OwnBranch', 'Allowed', 2, 'branch_confidential', array_fill(0.01::float4, ARRAY[384])::vector(384))
+           RETURNING doc_code`,
+        );
+        assert.equal(t2DocInsert.rowCount, 1);
       },
     );
     checks.push("tier_2_branch_isolation_and_no_hitl_self_approval");
@@ -344,6 +378,22 @@ export async function verifyRls() {
             RETURNING approval_id`,
         );
         assert.equal(canaryUpd.rowCount, 0, "Tier 3 must not cross tenant boundary");
+
+        // Tier 3 CAN insert & delete hq_restricted docs across authorized branches in own tenant (rolled back)
+        const t3SouthDoc = await tx.query(
+          `INSERT INTO erp_documents (tenant_id, branch_id, doc_code, title, content, required_tier, classification, embedding)
+           VALUES ('tenant_retail_01', 'branch_south', 'DOC-T3-SOUTH-OK', 'HQ South', 'Restricted HQ content', 3, 'hq_restricted', array_fill(0.01::float4, ARRAY[384])::vector(384))
+           RETURNING doc_code`,
+        );
+        assert.equal(t3SouthDoc.rowCount, 1);
+
+        // Tier 3 CANNOT insert into canary tenant
+        await assertFailsSql(
+          tx,
+          "tier_3_documents_cross_tenant_denied",
+          `INSERT INTO erp_documents (tenant_id, branch_id, doc_code, title, content, required_tier, classification, embedding)
+           VALUES ('tenant_canary_02', 'branch_east', 'DOC-T3-CANARY', 'CrossTenant', 'Blocked', 3, 'hq_restricted', array_fill(0.01::float4, ARRAY[384])::vector(384))`,
+        );
       },
     );
 

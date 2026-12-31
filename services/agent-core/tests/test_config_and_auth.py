@@ -73,6 +73,27 @@ def test_config_loads_public_key_only_and_defaults_deterministic(tmp_path: Path)
             env_overrides={"ODIN_LLM_PROVIDER": "gemini"},
         )
 
+    # Embedding defaults and validation
+    assert cfg.embedding_provider == "deterministic"
+    assert cfg.embedding_model == "deterministic-384-v1"
+    assert cfg.max_upload_bytes == 5_242_880
+
+    gem_emb_cfg = load_agent_core_config(
+        process_env={},
+        env_overrides={
+            "ODIN_EMBEDDING_PROVIDER": "gemini",
+            "ODIN_LLM_API_KEY": "ephemeral-test-placeholder",
+        },
+    )
+    assert gem_emb_cfg.embedding_provider == "gemini"
+    assert gem_emb_cfg.embedding_model == "gemini-embedding-001"
+
+    with pytest.raises(AgentCoreConfigError, match="unsupported ODIN_EMBEDDING_PROVIDER"):
+        load_agent_core_config(
+            process_env={},
+            env_overrides={"ODIN_EMBEDDING_PROVIDER": "unknown-provider"},
+        )
+
 
 def test_config_rejects_private_key_and_admin_db_url(tmp_path: Path) -> None:
     real_env = AGENT_ENV_PATH.read_text(encoding="utf-8")

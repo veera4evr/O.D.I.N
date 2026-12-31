@@ -117,14 +117,17 @@ export interface WorkspaceSnapshot {
 }
 
 export interface CitationRecord {
-  readonly source_type: "erp_doc" | "tool_output";
+  readonly source_type: "erp_doc" | "erp_tool" | "tool_output";
   readonly id: string;
-  readonly detail: string;
+  readonly title?: string;
+  readonly detail?: string;
+  readonly branch_id?: string | null;
+  readonly required_tier?: number | null;
 }
 
 export interface GroundingVerificationResult {
   readonly verified: boolean;
-  readonly violations: string[];
+  readonly violations: Array<string | { readonly code: string; readonly detail: string; readonly token?: string }>;
   readonly checked_claims: number;
 }
 
@@ -132,6 +135,8 @@ export interface SecurityFlags {
   readonly prompt_injection_detected: boolean;
   readonly indicators: string[];
   readonly masked_tools: string[];
+  readonly indirect_injection_detected?: boolean;
+  readonly indirect_injection_indicators?: string[];
 }
 
 export interface ToolExecutionSummary {
@@ -287,6 +292,53 @@ export interface AuditLogsResponse {
   readonly chain_integrity: AuditChainIntegrity;
   readonly logs: AuditLogRow[];
   readonly audit_event_id: string;
+}
+
+export interface DocumentsIngestChunkPreview {
+  readonly chunk_index: number;
+  readonly doc_code: string;
+  readonly title: string;
+  readonly content_preview: string;
+  readonly injection_flagged: boolean;
+  readonly injection_indicators: string[];
+}
+
+export interface DocumentsIngestResponse {
+  readonly served_for_persona_id?: string;
+  readonly served_for_tenant_id?: string | null;
+  readonly request_id: string;
+  readonly status: "EXECUTED" | "REPLAYED" | "SHADOW_PREVIEW" | "DENIED" | "ERROR";
+  readonly verdict: "ALLOW" | "DENY" | "SHADOW" | "ERROR";
+  readonly reason_code: string;
+  readonly simulated: boolean;
+  readonly source_filename?: string | null;
+  readonly file_type?: "pdf" | "csv" | "xlsx" | "txt" | "md" | null;
+  readonly doc_code_prefix?: string | null;
+  readonly branch_id?: string | null;
+  readonly required_tier?: number | null;
+  readonly classification?: DataClassification | null;
+  readonly chunk_count: number;
+  readonly batch_count: number;
+  readonly idempotency_keys: string[];
+  readonly inserted_doc_codes: string[];
+  readonly sample_chunks: DocumentsIngestChunkPreview[];
+  readonly indirect_injection_detected: boolean;
+  readonly injection_indicators: string[];
+  readonly rollback_applied: boolean;
+  readonly shadow_diff: Record<string, unknown> | null;
+  readonly answer: string;
+  readonly audit_event_ids: string[];
+  readonly error?: string;
+  readonly message?: string;
+}
+
+export interface LlmTelemetry {
+  readonly llm_provider: string;
+  readonly planner_model: string;
+  readonly verifier_model: string;
+  readonly embedding_provider: string;
+  readonly embedding_model: string;
+  readonly circuit_breaker_state: string;
 }
 
 export interface ServiceHealthItem {

@@ -333,6 +333,23 @@ TOOL_MANIFESTS: dict[str, ToolManifest] = {
         hitl_approver_min_tier=None,
         description="Pre-filtered SOP, policy, and memo retrieval scoped by (tenant_id, tier, branch_id).",
     ),
+    "erp.docs.ingest": ToolManifest(
+        tool_name="erp.docs.ingest",
+        version="1.0.0",
+        risk_class=1,
+        min_tier=2,
+        classification="branch_confidential",
+        branch_scope="single_branch",
+        requires_idempotency_key=True,
+        supports_rollback=True,
+        supports_shadow_mode=True,
+        requires_hitl=False,
+        hitl_approver_min_tier=None,
+        description=(
+            "Reversible branch-scoped document chunk and 384-d embedding ingestion "
+            "with anti-escalation tier ceiling, idempotency, rollback, and Shadow Mode diff."
+        ),
+    ),
     "erp.inventory.adjust_stock": ToolManifest(
         tool_name="erp.inventory.adjust_stock",
         version="1.0.0",

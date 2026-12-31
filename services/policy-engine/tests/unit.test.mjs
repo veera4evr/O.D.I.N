@@ -970,3 +970,118 @@ test("HTTP server enforces Law 5 audit failure abort, Shadow Mode toggle, Class 
     assert.equal(auditWriter.records.length, 5);
   });
 });
+
+test("erp.docs.ingest policy enforcement: Tier 1 DENY_TIER_INSUFFICIENT, Tier 2 single-branch, Tier 3 multi-branch", () => {
+  const store = new TenantPolicyStore(true);
+
+  // Tier 1 blocked with DENY_TIER_INSUFFICIENT
+  const t1Deny = evaluatePolicyRequest(
+    {
+      principal: {
+        sub: "associate_north_01",
+        tenant_id: "tenant_retail_01",
+        tier: 1,
+        branch_id: "branch_north",
+      },
+      requested_action: {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_north",
+        shadow_mode: true,
+      },
+    },
+    store,
+  );
+  assert.equal(t1Deny.decision.verdict, "DENY");
+  assert.equal(t1Deny.decision.reason_code, "DENY_TIER_INSUFFICIENT");
+  assert.equal(t1Deny.tokenMaxRiskClass, null);
+
+  // Tier 2 allowed in own branch, denied in branch_south
+  const t2Allow = evaluatePolicyRequest(
+    {
+      principal: {
+        sub: "manager_north_01",
+        tenant_id: "tenant_retail_01",
+        tier: 2,
+        branch_id: "branch_north",
+      },
+      requested_action: {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_north",
+        shadow_mode: true,
+      },
+    },
+    store,
+  );
+  assert.equal(t2Allow.decision.verdict, "ALLOW");
+  assert.equal(t2Allow.tokenMaxRiskClass, 1);
+
+  const t2CrossBranch = evaluatePolicyRequest(
+    {
+      principal: {
+        sub: "manager_north_01",
+        tenant_id: "tenant_retail_01",
+        tier: 2,
+        branch_id: "branch_north",
+      },
+      requested_action: {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_south",
+        shadow_mode: true,
+      },
+    },
+    store,
+  );
+  assert.equal(t2CrossBranch.decision.verdict, "DENY");
+  assert.equal(t2CrossBranch.decision.reason_code, "DENY_CROSS_BRANCH");
+
+  // Tier 3 allowed in branch_south within own tenant, denied in canary tenant
+  const t3South = evaluatePolicyRequest(
+    {
+      principal: {
+        sub: "hq_admin_01",
+        tenant_id: "tenant_retail_01",
+        tier: 3,
+        branch_id: "branch_north",
+        authorized_branches: ["branch_north", "branch_south"],
+      },
+      requested_action: {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_south",
+        shadow_mode: true,
+      },
+    },
+    store,
+  );
+  assert.equal(t3South.decision.verdict, "ALLOW");
+  assert.equal(t3South.tokenMaxRiskClass, 1);
+
+  const t3Canary = evaluatePolicyRequest(
+    {
+      principal: {
+        sub: "hq_admin_01",
+        tenant_id: "tenant_retail_01",
+        tier: 3,
+        branch_id: "branch_north",
+        authorized_branches: ["branch_north", "branch_south"],
+      },
+      requested_action: {
+        tool_name: "erp.docs.ingest",
+        risk_class: 1,
+        target_tenant_id: "tenant_canary_02",
+        target_branch_id: "branch_east",
+        shadow_mode: true,
+      },
+    },
+    store,
+  );
+  assert.equal(t3Canary.decision.verdict, "DENY");
+  assert.equal(t3Canary.decision.reason_code, "DENY_CROSS_TENANT");
+});

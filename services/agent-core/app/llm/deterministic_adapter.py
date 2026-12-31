@@ -284,7 +284,28 @@ class DeterministicLlmAdapter(LlmAdapter):
 
         if any(
             k in lowered
-            for k in ("sop", "policy", "memo", "rebate", "guideline", "procedure", "restock threshold", "lease")
+            for k in (
+                "sop",
+                "policy",
+                "memo",
+                "rebate",
+                "guideline",
+                "procedure",
+                "restock threshold",
+                "lease",
+                "document",
+                "uploaded",
+                "pdf",
+                "csv",
+                "xlsx",
+                "contract",
+                "playbook",
+                "handbook",
+                "vendor",
+                "supplier",
+                "clause",
+                "doc-",
+            )
         ):
             if documents:
                 return PlannerPlan(
@@ -300,7 +321,25 @@ class DeterministicLlmAdapter(LlmAdapter):
                 doc_citations=[],
             )
 
-        if "erp.inventory.lookup" in allowed_names:
+        if "erp.inventory.lookup" in allowed_names and (
+            sku is not None
+            or any(
+                k in lowered
+                for k in (
+                    "inventory",
+                    "stock",
+                    "quantity",
+                    "shelf",
+                    "unit price",
+                    "units",
+                    "apple",
+                    "milk",
+                    "espresso",
+                    "bread",
+                    "coffee",
+                )
+            )
+        ):
             lookup_args: dict[str, Any] = {}
             if sku:
                 lookup_args["sku"] = sku
@@ -316,6 +355,28 @@ class DeterministicLlmAdapter(LlmAdapter):
                     )
                 ],
                 doc_citations=[d.doc_code for d in documents[:1]],
+            )
+
+        if documents:
+            return PlannerPlan(
+                intent_type="answer_from_docs",
+                steps=[],
+                doc_citations=[d.doc_code for d in documents[:2]],
+            )
+
+        if "erp.inventory.lookup" in allowed_names:
+            return PlannerPlan(
+                intent_type="tool_execution",
+                steps=[
+                    PlannedToolStep(
+                        tool_name="erp.inventory.lookup",
+                        target_branch_id=effective_branch,
+                        arguments={},
+                        shadow_mode=True,
+                        rationale="Fallback branch SKU inventory lookup.",
+                    )
+                ],
+                doc_citations=[],
             )
 
         return PlannerPlan(

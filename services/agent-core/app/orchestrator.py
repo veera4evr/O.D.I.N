@@ -7,6 +7,8 @@ from uuid import UUID, uuid4
 from app.api.schemas import (
     AgentQueryRequest,
     AgentQueryResponse,
+    DocumentsIngestChunkPreview,
+    DocumentsIngestResponse,
     HitlResumeRequest,
     HitlResumeResponse,
     RollbackRequest,
@@ -24,6 +26,7 @@ from app.contracts.models import (
     PolicyRequestedAction,
     ToolInvocation,
 )
+from app.ingestion import DocumentParseError, pack_ingestion_batches, parse_and_chunk_document
 from app.llm.base import LlmAdapter, LlmProviderError
 from app.llm.circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
 from app.planner.bounds_firewall import (
@@ -37,9 +40,48 @@ from app.retrieval.context_retriever import (
     PreFilterDeniedError,
     RetrievedDocument,
 )
-from app.retrieval.firewall import InboundScreenResult, screen_inbound_query
+from app.retrieval.embeddings import (
+    DeterministicEmbeddingAdapter,
+    EmbeddingAdapter,
+    EmbeddingProviderError,
+)
+from app.retrieval.firewall import (
+    InboundScreenResult,
+    detect_injection_indicators,
+    screen_inbound_query,
+)
 from app.verifier.grounding_verifier import GroundingVerifier
 from app.verifier.models import GroundingVerificationResult
+
+_TIER_CLASSIFICATION_MAP: dict[int, str] = {
+    1: "operational",
+    2: "branch_confidential",
+    3: "hq_restricted",
+}
+
+
+def _collect_indirect_doc_indicators(documents: list[RetrievedDocument]) -> list[str]:
+    indicators: list[str] = []
+    for doc in documents:
+        for label in detect_injection_indicators(f"{doc.title}\n{doc.content}"):
+            if label not in indicators:
+                indicators.append(label)
+    return indicators
+
+
+def _build_security_flags(
+    screen: InboundScreenResult,
+    masked_tool_names: list[str],
+    indirect_indicators: list[str] | None = None,
+) -> SecurityFlags:
+    doc_inds = list(indirect_indicators or [])
+    return SecurityFlags(
+        prompt_injection_detected=screen.prompt_injection_detected,
+        indicators=screen.indicators,
+        masked_tools=masked_tool_names,
+        indirect_injection_detected=len(doc_inds) > 0,
+        indirect_injection_indicators=doc_inds,
+    )
 
 
 def _empty_grounding(*, verified: bool = True) -> GroundingVerificationResult:
@@ -100,6 +142,7 @@ class AgentOrchestrator:
         mcp_client: McpClient,
         llm_adapter: LlmAdapter,
         circuit_breaker: CircuitBreaker,
+        embedding_adapter: EmbeddingAdapter | None = None,
     ) -> None:
         self._config = config
         self._policy = policy_client
@@ -108,6 +151,11 @@ class AgentOrchestrator:
         self._planner = PlannerBrain(llm_adapter)
         self._verifier = GroundingVerifier(llm_adapter)
         self._cb = circuit_breaker
+        self._embeddings: EmbeddingAdapter = (
+            embedding_adapter
+            if embedding_adapter is not None
+            else DeterministicEmbeddingAdapter(model_name=config.embedding_model)
+        )
 
     async def handle_query(self, req: AgentQueryRequest) -> tuple[int, AgentQueryResponse]:
         request_id = uuid4()
@@ -139,12 +187,31 @@ class AgentOrchestrator:
                 ),
             )
 
-        # 2. Pre-Filtered Context Retrieval & Dynamic Tool Masking
+        # 2. Pre-Filtered Context Retrieval & Dynamic Tool Masking (auto-embedding query if omitted)
+        doc_query_embedding = req.doc_query_embedding
+        if doc_query_embedding is None:
+            try:
+                doc_query_embedding = await self._embeddings.embed_query(screen.sanitized_query)
+            except EmbeddingProviderError as exc:
+                return (
+                    503,
+                    AgentQueryResponse(
+                        request_id=request_id,
+                        status="ERROR",
+                        verdict="ERROR",
+                        reason_code="EMBEDDING_PROVIDER_ERROR",
+                        answer=f"Query embedding failed closed: {exc}",
+                        grounding=_empty_grounding(verified=False),
+                        security_flags=_build_security_flags(screen, []),
+                        audit_event_ids=audit_event_ids,
+                    ),
+                )
+
         try:
             context = await self._retriever.retrieve(
                 principal=req.principal,
                 target_branch_id=req.target_branch_id,
-                doc_query_embedding=req.doc_query_embedding,
+                doc_query_embedding=doc_query_embedding,
             )
         except PreFilterDeniedError as exc:
             if exc.audit_event_id:
@@ -191,6 +258,8 @@ class AgentOrchestrator:
             audit_event_ids.append(context.policy_audit_event_id)
         audit_event_ids.append(context.mcp_audit_event_id)
         masked_tool_names = [t.name for t in context.masked_tools]
+        indirect_indicators = _collect_indirect_doc_indicators(context.documents)
+        indirect_detected = len(indirect_indicators) > 0
 
         # 3. Prompt-Injection Audit Continuity Gate (Law 5):
         # Flagged prompt-injection / privilege-escalation attempts still flow through
@@ -219,6 +288,8 @@ class AgentOrchestrator:
                         prompt_injection_detected=True,
                         indicators=screen.indicators,
                         masked_tools=masked_tool_names,
+                        indirect_injection_detected=indirect_detected,
+                        indirect_injection_indicators=indirect_indicators,
                     ),
                     audit_event_ids=audit_event_ids,
                 ),
@@ -251,11 +322,7 @@ class AgentOrchestrator:
                     reason_code=code,
                     answer=f"Agent planner failed closed: {exc}",
                     grounding=_empty_grounding(verified=False),
-                    security_flags=SecurityFlags(
-                        prompt_injection_detected=screen.prompt_injection_detected,
-                        indicators=screen.indicators,
-                        masked_tools=masked_tool_names,
-                    ),
+                    security_flags=_build_security_flags(screen, masked_tool_names, indirect_indicators),
                     audit_event_ids=audit_event_ids,
                 ),
             )
@@ -285,11 +352,7 @@ class AgentOrchestrator:
                     reason_code=deny_eval.decision.reason_code,
                     answer=plan.refusal_reason or deny_eval.decision.reason,
                     grounding=_empty_grounding(verified=True),
-                    security_flags=SecurityFlags(
-                        prompt_injection_detected=screen.prompt_injection_detected,
-                        indicators=screen.indicators,
-                        masked_tools=masked_tool_names,
-                    ),
+                    security_flags=_build_security_flags(screen, masked_tool_names, indirect_indicators),
                     audit_event_ids=audit_event_ids,
                 ),
             )
@@ -304,12 +367,33 @@ class AgentOrchestrator:
                 screen=screen,
                 audit_event_ids=audit_event_ids,
                 policy_summary=None,
+                indirect_indicators=indirect_indicators,
             )
 
         # 6. Deterministic Bounds & Schema Firewall BEFORE calling policy-engine / mcp-erp
         try:
-            validated_steps = validate_planned_steps(plan, context.masked_tools)
+            validated_steps = validate_planned_steps(
+                plan,
+                context.masked_tools,
+                indirect_injection_detected=indirect_detected,
+            )
         except BoundsFirewallError as exc:
+            if exc.error_code == "INDIRECT_INJECTION_BLOCKED":
+                return (
+                    403,
+                    AgentQueryResponse(
+                        request_id=request_id,
+                        status="DENIED",
+                        verdict="DENY",
+                        reason_code="INDIRECT_INJECTION_BLOCKED",
+                        answer=str(exc),
+                        grounding=_empty_grounding(verified=True),
+                        security_flags=_build_security_flags(
+                            screen, masked_tool_names, indirect_indicators
+                        ),
+                        audit_event_ids=audit_event_ids,
+                    ),
+                )
             if exc.error_code == "TOOL_NOT_IN_MASKED_SET" and exc.tool_name in TOOL_MANIFESTS:
                 manifest = TOOL_MANIFESTS[exc.tool_name]
                 target_branch = req.target_branch_id or req.principal.branch_id
@@ -334,10 +418,8 @@ class AgentOrchestrator:
                         reason_code=deny_eval.decision.reason_code,
                         answer=str(exc),
                         grounding=_empty_grounding(verified=True),
-                        security_flags=SecurityFlags(
-                            prompt_injection_detected=screen.prompt_injection_detected,
-                            indicators=screen.indicators,
-                            masked_tools=masked_tool_names,
+                        security_flags=_build_security_flags(
+                            screen, masked_tool_names, indirect_indicators
                         ),
                         audit_event_ids=audit_event_ids,
                     ),
@@ -352,10 +434,8 @@ class AgentOrchestrator:
                     reason_code=exc.error_code,
                     answer=str(exc),
                     grounding=_empty_grounding(verified=False),
-                    security_flags=SecurityFlags(
-                        prompt_injection_detected=screen.prompt_injection_detected,
-                        indicators=screen.indicators,
-                        masked_tools=masked_tool_names,
+                    security_flags=_build_security_flags(
+                        screen, masked_tool_names, indirect_indicators
                     ),
                     audit_event_ids=audit_event_ids,
                 ),
@@ -398,10 +478,8 @@ class AgentOrchestrator:
                         reason_code=exc.error_code,
                         answer=str(exc),
                         grounding=_empty_grounding(verified=False),
-                        security_flags=SecurityFlags(
-                            prompt_injection_detected=screen.prompt_injection_detected,
-                            indicators=screen.indicators,
-                            masked_tools=masked_tool_names,
+                        security_flags=_build_security_flags(
+                            screen, masked_tool_names, indirect_indicators
                         ),
                         audit_event_ids=audit_event_ids,
                     ),
@@ -429,10 +507,8 @@ class AgentOrchestrator:
                         reason_code=eval_res.decision.reason_code,
                         answer=eval_res.decision.reason,
                         grounding=_empty_grounding(verified=True),
-                        security_flags=SecurityFlags(
-                            prompt_injection_detected=screen.prompt_injection_detected,
-                            indicators=screen.indicators,
-                            masked_tools=masked_tool_names,
+                        security_flags=_build_security_flags(
+                            screen, masked_tool_names, indirect_indicators
                         ),
                         audit_event_ids=audit_event_ids,
                     ),
@@ -485,10 +561,8 @@ class AgentOrchestrator:
                         reason_code=exc.error_code,
                         answer=str(exc),
                         grounding=_empty_grounding(verified=False),
-                        security_flags=SecurityFlags(
-                            prompt_injection_detected=screen.prompt_injection_detected,
-                            indicators=screen.indicators,
-                            masked_tools=masked_tool_names,
+                        security_flags=_build_security_flags(
+                            screen, masked_tool_names, indirect_indicators
                         ),
                         audit_event_ids=audit_event_ids,
                     ),
@@ -513,7 +587,372 @@ class AgentOrchestrator:
             screen=screen,
             audit_event_ids=audit_event_ids,
             policy_summary=None,
+            indirect_indicators=indirect_indicators,
         )
+
+    async def handle_documents_ingest(
+        self,
+        *,
+        principal: PolicyPrincipal,
+        target_branch_id: str | None,
+        required_tier: int,
+        classification: str,
+        shadow_mode: bool,
+        idempotency_key: str,
+        filename: str,
+        raw_bytes: bytes,
+        doc_code_prefix: str | None = None,
+        title: str | None = None,
+        reason: str = "Multimodal document ingestion",
+    ) -> tuple[int, DocumentsIngestResponse]:
+        request_id = uuid4()
+        audit_event_ids: list[str] = []
+        assert principal.tenant_id is not None
+        assert principal.branch_id is not None
+        resolved_branch = target_branch_id or principal.branch_id
+
+        expected_classification = _TIER_CLASSIFICATION_MAP.get(required_tier)
+        if expected_classification != classification:
+            return (
+                422,
+                DocumentsIngestResponse(
+                    request_id=request_id,
+                    status="ERROR",
+                    verdict="ERROR",
+                    reason_code="INVALID_TIER_CLASSIFICATION",
+                    simulated=True,
+                    branch_id=resolved_branch,
+                    required_tier=required_tier,
+                    classification=None,
+                    answer=(
+                        f"required_tier={required_tier} requires classification "
+                        f"'{expected_classification}', got '{classification}'."
+                    ),
+                    audit_event_ids=audit_event_ids,
+                ),
+            )
+
+        # 1. Deterministic Policy Engine gate BEFORE parsing or embedding untrusted bytes.
+        try:
+            eval_res = await self._policy.evaluate(
+                principal,
+                PolicyRequestedAction(
+                    tool_name="erp.docs.ingest",
+                    risk_class=1,
+                    target_tenant_id=principal.tenant_id,
+                    target_branch_id=resolved_branch,
+                    shadow_mode=shadow_mode,
+                ),
+            )
+        except PolicyClientError as exc:
+            return (
+                exc.status_code if exc.status_code in (401, 403, 503) else 503,
+                DocumentsIngestResponse(
+                    request_id=request_id,
+                    status="DENIED" if exc.status_code == 403 else "ERROR",
+                    verdict="DENY" if exc.status_code == 403 else "ERROR",
+                    reason_code=exc.error_code,
+                    simulated=True,
+                    branch_id=resolved_branch,
+                    required_tier=required_tier,
+                    classification=classification,  # type: ignore[arg-type]
+                    answer=str(exc),
+                    audit_event_ids=audit_event_ids,
+                ),
+            )
+
+        if eval_res.audit_event_id:
+            audit_event_ids.append(eval_res.audit_event_id)
+
+        if (
+            eval_res.decision.verdict == "DENY"
+            or eval_res.obo_token is None
+            or eval_res.token_claims is None
+        ):
+            return (
+                403,
+                DocumentsIngestResponse(
+                    request_id=request_id,
+                    status="DENIED",
+                    verdict="DENY",
+                    reason_code=eval_res.decision.reason_code,
+                    simulated=True,
+                    branch_id=resolved_branch,
+                    required_tier=required_tier,
+                    classification=classification,  # type: ignore[arg-type]
+                    answer=eval_res.decision.reason,
+                    audit_event_ids=audit_event_ids,
+                ),
+            )
+
+        # 2. Safe local file validation, extraction, chunking, and indirect-injection screening.
+        try:
+            parsed = parse_and_chunk_document(
+                filename=filename,
+                raw_bytes=raw_bytes,
+                max_upload_bytes=self._config.max_upload_bytes,
+                doc_code_prefix=doc_code_prefix,
+                title=title,
+            )
+        except DocumentParseError as exc:
+            return (
+                exc.status_code,
+                DocumentsIngestResponse(
+                    request_id=request_id,
+                    status="ERROR",
+                    verdict="ERROR",
+                    reason_code=exc.error_code,
+                    simulated=True,
+                    branch_id=resolved_branch,
+                    required_tier=required_tier,
+                    classification=classification,  # type: ignore[arg-type]
+                    answer=exc.message,
+                    audit_event_ids=audit_event_ids,
+                ),
+            )
+
+        sample_chunks = [
+            DocumentsIngestChunkPreview(
+                chunk_index=c.chunk_index,
+                doc_code=c.doc_code,
+                title=c.title,
+                content_preview=c.content[:240],
+                injection_flagged=c.injection_flagged,
+                injection_indicators=c.injection_indicators,
+            )
+            for c in parsed.chunks[:5]
+        ]
+
+        # 3. Generate compact 384-d embeddings (`RETRIEVAL_DOCUMENT`) and pack < 52 KB batches.
+        try:
+            embeddings = await self._embeddings.embed_texts(
+                [c.content for c in parsed.chunks],
+                task_type="RETRIEVAL_DOCUMENT",
+                title=parsed.title,
+            )
+            packed_batches = pack_ingestion_batches(
+                parsed=parsed,
+                embeddings=embeddings,
+                tenant_id=eval_res.token_claims.tenant_id,
+                branch_id=resolved_branch,
+                required_tier=required_tier,
+                classification=classification,
+                reason=reason,
+                base_idempotency_key=idempotency_key,
+                shadow_mode=bool(eval_res.token_claims.shadow_mode or shadow_mode),
+            )
+        except (EmbeddingProviderError, DocumentParseError) as exc:
+            return (
+                exc.status_code if isinstance(exc, DocumentParseError) else 503,
+                DocumentsIngestResponse(
+                    request_id=request_id,
+                    status="ERROR",
+                    verdict="ERROR",
+                    reason_code=exc.error_code if isinstance(exc, DocumentParseError) else "EMBEDDING_PROVIDER_ERROR",
+                    simulated=True,
+                    source_filename=parsed.source_filename,
+                    file_type=parsed.file_type,
+                    doc_code_prefix=parsed.doc_code_prefix,
+                    branch_id=resolved_branch,
+                    required_tier=required_tier,
+                    classification=classification,  # type: ignore[arg-type]
+                    chunk_count=len(parsed.chunks),
+                    sample_chunks=sample_chunks,
+                    indirect_injection_detected=parsed.injection_flagged,
+                    injection_indicators=parsed.injection_indicators,
+                    answer=str(exc),
+                    audit_event_ids=audit_event_ids,
+                ),
+            )
+
+        # 4. Invoke mcp-erp per batch with deterministic multi-batch rollback compensation.
+        claims = eval_res.token_claims
+        effective_shadow = bool(claims.shadow_mode or shadow_mode)
+        batch_keys = [b.idempotency_key for b in packed_batches]
+        committed_live_keys: list[str] = []
+        inserted_codes: list[str] = []
+        batch_receipts: list[McpExecutionReceipt] = []
+
+        for batch in packed_batches:
+            invocation = ToolInvocation(
+                invocation_id=uuid4(),
+                tool_name="erp.docs.ingest",
+                risk_class=1,
+                tenant_id=claims.tenant_id,
+                branch_id=resolved_branch,
+                actor_sub=claims.sub,
+                actor_tier=claims.tier,
+                obo_token_jti=claims.jti,
+                shadow_mode=effective_shadow,
+                idempotency_key=batch.idempotency_key,
+                arguments=batch.args,
+                hitl_approval_id=None,
+                requested_at=datetime.now(UTC),
+            )
+            try:
+                receipt = await self._mcp.invoke_tool(eval_res.obo_token, invocation)
+            except McpClientError as exc:
+                if exc.audit_event_id:
+                    audit_event_ids.append(exc.audit_event_id)
+                rollback_applied = False
+                if committed_live_keys:
+                    rollback_applied = await self._compensate_committed_docs_ingest(
+                        obo_token=eval_res.obo_token,
+                        tenant_id=claims.tenant_id,
+                        branch_id=resolved_branch,
+                        actor_sub=claims.sub,
+                        actor_tier=claims.tier,
+                        obo_jti=claims.jti,
+                        committed_keys=committed_live_keys,
+                        audit_event_ids=audit_event_ids,
+                    )
+                is_denied = exc.status_code in (401, 403)
+                return (
+                    exc.status_code,
+                    DocumentsIngestResponse(
+                        request_id=request_id,
+                        status="DENIED" if is_denied else "ERROR",
+                        verdict="DENY" if is_denied else "ERROR",
+                        reason_code=exc.error_code,
+                        simulated=effective_shadow,
+                        source_filename=parsed.source_filename,
+                        file_type=parsed.file_type,
+                        doc_code_prefix=parsed.doc_code_prefix,
+                        branch_id=resolved_branch,
+                        required_tier=required_tier,
+                        classification=classification,  # type: ignore[arg-type]
+                        chunk_count=len(parsed.chunks),
+                        batch_count=len(packed_batches),
+                        idempotency_keys=batch_keys,
+                        sample_chunks=sample_chunks,
+                        indirect_injection_detected=parsed.injection_flagged,
+                        injection_indicators=parsed.injection_indicators,
+                        rollback_applied=rollback_applied,
+                        answer=str(exc),
+                        audit_event_ids=audit_event_ids,
+                    ),
+                )
+
+            audit_event_ids.append(receipt.audit_event_id)
+            batch_receipts.append(receipt)
+            if not effective_shadow and receipt.status == "EXECUTED":
+                committed_live_keys.append(batch.idempotency_key)
+            raw_codes = receipt.data.get("inserted_doc_codes") or receipt.data.get("planned_doc_codes")
+            if isinstance(raw_codes, list):
+                inserted_codes.extend(str(c) for c in raw_codes)
+            elif not inserted_codes:
+                inserted_codes.extend(batch.doc_codes)
+
+        last_receipt = batch_receipts[-1]
+        if effective_shadow or last_receipt.status == "SHADOW_PREVIEW":
+            shadow_diff = dict(batch_receipts[0].data)
+            shadow_diff["batch_count"] = len(packed_batches)
+            shadow_diff["total_chunk_count"] = len(parsed.chunks)
+            shadow_diff["planned_doc_codes"] = [c.doc_code for c in parsed.chunks]
+            return (
+                200,
+                DocumentsIngestResponse(
+                    request_id=request_id,
+                    status="SHADOW_PREVIEW",
+                    verdict="SHADOW",
+                    reason_code="ALLOWED",
+                    simulated=True,
+                    source_filename=parsed.source_filename,
+                    file_type=parsed.file_type,
+                    doc_code_prefix=parsed.doc_code_prefix,
+                    branch_id=resolved_branch,
+                    required_tier=required_tier,
+                    classification=classification,  # type: ignore[arg-type]
+                    chunk_count=len(parsed.chunks),
+                    batch_count=len(packed_batches),
+                    idempotency_keys=batch_keys,
+                    inserted_doc_codes=[c.doc_code for c in parsed.chunks],
+                    sample_chunks=sample_chunks,
+                    indirect_injection_detected=parsed.injection_flagged,
+                    injection_indicators=parsed.injection_indicators,
+                    shadow_diff=shadow_diff,
+                    answer=(
+                        f"Shadow Mode preview prepared {len(parsed.chunks)} chunk(s) from "
+                        f"'{parsed.source_filename}' ({parsed.doc_code_prefix}) across {len(packed_batches)} "
+                        f"batch(es) under Tier {required_tier} ({classification}) with ZERO live DB inserts."
+                    ),
+                    audit_event_ids=audit_event_ids,
+                ),
+            )
+
+        status_val: Literal["EXECUTED", "REPLAYED"] = (
+            "REPLAYED" if all(r.status == "REPLAYED" for r in batch_receipts) else "EXECUTED"
+        )
+        return (
+            200,
+            DocumentsIngestResponse(
+                request_id=request_id,
+                status=status_val,
+                verdict="ALLOW",
+                reason_code="ALLOWED",
+                simulated=False,
+                source_filename=parsed.source_filename,
+                file_type=parsed.file_type,
+                doc_code_prefix=parsed.doc_code_prefix,
+                branch_id=resolved_branch,
+                required_tier=required_tier,
+                classification=classification,  # type: ignore[arg-type]
+                chunk_count=len(parsed.chunks),
+                batch_count=len(packed_batches),
+                idempotency_keys=batch_keys,
+                inserted_doc_codes=inserted_codes,
+                sample_chunks=sample_chunks,
+                indirect_injection_detected=parsed.injection_flagged,
+                injection_indicators=parsed.injection_indicators,
+                shadow_diff=None,
+                answer=(
+                    f"Ingested {len(parsed.chunks)} chunk(s) from '{parsed.source_filename}' "
+                    f"({parsed.doc_code_prefix}) into branch '{resolved_branch}' at Tier {required_tier} "
+                    f"({classification}) [{status_val}]."
+                ),
+                audit_event_ids=audit_event_ids,
+            ),
+        )
+
+    async def _compensate_committed_docs_ingest(
+        self,
+        *,
+        obo_token: str,
+        tenant_id: str,
+        branch_id: str,
+        actor_sub: str,
+        actor_tier: int,
+        obo_jti: UUID,
+        committed_keys: list[str],
+        audit_event_ids: list[str],
+    ) -> bool:
+        all_ok = True
+        for target_key in reversed(committed_keys):
+            invocation = ToolInvocation(
+                invocation_id=uuid4(),
+                tool_name="erp.docs.ingest",
+                risk_class=1,
+                tenant_id=tenant_id,
+                branch_id=branch_id,
+                actor_sub=actor_sub,
+                actor_tier=actor_tier,
+                obo_token_jti=obo_jti,
+                shadow_mode=False,
+                idempotency_key=f"rb-ingest-{uuid4()}",
+                arguments={
+                    "action": "rollback",
+                    "target_idempotency_key": target_key,
+                    "reason": "Compensating rollback after multi-batch ingest failure",
+                },
+                hitl_approval_id=None,
+                requested_at=datetime.now(UTC),
+            )
+            try:
+                receipt = await self._mcp.invoke_tool(obo_token, invocation)
+                audit_event_ids.append(receipt.audit_event_id)
+            except Exception:
+                all_ok = False
+        return all_ok
 
     async def handle_hitl_resume(self, req: HitlResumeRequest) -> tuple[int, HitlResumeResponse]:
         request_id = uuid4()
@@ -930,7 +1369,9 @@ class AgentOrchestrator:
         screen: InboundScreenResult,
         audit_event_ids: list[str],
         policy_summary: str | None,
+        indirect_indicators: list[str] | None = None,
     ) -> tuple[int, AgentQueryResponse]:
+        doc_inds = list(indirect_indicators or [])
         raw_receipts = [r.model_dump(mode="json") for r in receipts]
         try:
             answer, citations, grounding = await self._verifier.synthesize_and_verify(
@@ -950,11 +1391,7 @@ class AgentOrchestrator:
                     reason_code=code,
                     answer=f"Brain B Grounding Verifier failed closed: {exc}",
                     grounding=_empty_grounding(verified=False),
-                    security_flags=SecurityFlags(
-                        prompt_injection_detected=screen.prompt_injection_detected,
-                        indicators=screen.indicators,
-                        masked_tools=masked_tool_names,
-                    ),
+                    security_flags=_build_security_flags(screen, masked_tool_names, doc_inds),
                     audit_event_ids=audit_event_ids,
                 ),
             )
@@ -976,11 +1413,7 @@ class AgentOrchestrator:
                     shadow_diff=_extract_shadow_diff(last_receipt),
                     hitl_request=_extract_hitl_request_data(last_receipt),
                     grounding=grounding,
-                    security_flags=SecurityFlags(
-                        prompt_injection_detected=screen.prompt_injection_detected,
-                        indicators=screen.indicators,
-                        masked_tools=masked_tool_names,
-                    ),
+                    security_flags=_build_security_flags(screen, masked_tool_names, doc_inds),
                     audit_event_ids=audit_event_ids,
                 ),
             )
@@ -999,11 +1432,7 @@ class AgentOrchestrator:
                     shadow_diff=_extract_shadow_diff(last_receipt),
                     hitl_request=_extract_hitl_request_data(last_receipt),
                     grounding=grounding,
-                    security_flags=SecurityFlags(
-                        prompt_injection_detected=screen.prompt_injection_detected,
-                        indicators=screen.indicators,
-                        masked_tools=masked_tool_names,
-                    ),
+                    security_flags=_build_security_flags(screen, masked_tool_names, doc_inds),
                     audit_event_ids=audit_event_ids,
                 ),
             )
@@ -1022,11 +1451,7 @@ class AgentOrchestrator:
                     shadow_diff=_extract_shadow_diff(last_receipt),
                     hitl_request=None,
                     grounding=grounding,
-                    security_flags=SecurityFlags(
-                        prompt_injection_detected=screen.prompt_injection_detected,
-                        indicators=screen.indicators,
-                        masked_tools=masked_tool_names,
-                    ),
+                    security_flags=_build_security_flags(screen, masked_tool_names, doc_inds),
                     audit_event_ids=audit_event_ids,
                 ),
             )
@@ -1044,11 +1469,7 @@ class AgentOrchestrator:
                 shadow_diff=None,
                 hitl_request=None,
                 grounding=grounding,
-                security_flags=SecurityFlags(
-                    prompt_injection_detected=screen.prompt_injection_detected,
-                    indicators=screen.indicators,
-                    masked_tools=masked_tool_names,
-                ),
+                security_flags=_build_security_flags(screen, masked_tool_names, doc_inds),
                 audit_event_ids=audit_event_ids,
             ),
         )

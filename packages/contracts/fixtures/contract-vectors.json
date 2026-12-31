@@ -19,6 +19,23 @@
         }
       },
       {
+        "name": "tier_2_branch_north_docs_ingest",
+        "payload": {
+          "iss": "odin-policy-engine",
+          "aud": "odin-mcp-erp",
+          "sub": "manager_north_01",
+          "tenant_id": "tenant_retail_01",
+          "tier": 2,
+          "branch_id": "branch_north",
+          "allowed_tools": ["erp.docs.ingest"],
+          "max_risk_class": 1,
+          "shadow_mode": true,
+          "jti": "12121212-1212-4121-8121-121212121212",
+          "iat": 1735300000,
+          "exp": 1735300120
+        }
+      },
+      {
         "name": "tier_3_hq_cross_branch",
         "payload": {
           "iss": "odin-policy-engine",
@@ -151,6 +168,32 @@
           "obo_token_jti": null,
           "hitl_required": false
         }
+      },
+      {
+        "name": "deny_tier_1_docs_ingest",
+        "payload": {
+          "decision_id": "56565656-5656-4565-8565-565656565656",
+          "timestamp": "2026-12-31T14:00:00.000Z",
+          "verdict": "DENY",
+          "reason_code": "DENY_TIER_INSUFFICIENT",
+          "reason": "Tier 1 principal lacks minimum Tier 2 required for erp.docs.ingest.",
+          "principal": {
+            "sub": "associate_north_01",
+            "tenant_id": "tenant_retail_01",
+            "tier": 1,
+            "branch_id": "branch_north"
+          },
+          "requested_action": {
+            "tool_name": "erp.docs.ingest",
+            "risk_class": 1,
+            "target_tenant_id": "tenant_retail_01",
+            "target_branch_id": "branch_north",
+            "shadow_mode": true
+          },
+          "effective_scope": null,
+          "obo_token_jti": null,
+          "hitl_required": false
+        }
       }
     ],
     "invalid": [
@@ -232,6 +275,23 @@
           "hitl_approver_min_tier": 3,
           "description": "High-impact SKU retail price override paused in PENDING_HITL."
         }
+      },
+      {
+        "name": "class_1_docs_ingest",
+        "payload": {
+          "tool_name": "erp.docs.ingest",
+          "version": "1.0.0",
+          "risk_class": 1,
+          "min_tier": 2,
+          "classification": "branch_confidential",
+          "branch_scope": "single_branch",
+          "requires_idempotency_key": true,
+          "supports_rollback": true,
+          "supports_shadow_mode": true,
+          "requires_hitl": false,
+          "hitl_approver_min_tier": null,
+          "description": "Reversible branch-scoped document chunk and 384-d embedding ingestion."
+        }
       }
     ],
     "invalid": [
@@ -273,6 +333,24 @@
           "hitl_approval_id": null,
           "requested_at": "2026-12-27T14:05:00.000Z"
         }
+      },
+      {
+        "name": "class_1_docs_ingest_with_idempotency",
+        "payload": {
+          "invocation_id": "67676767-6767-4676-8676-676767676767",
+          "tool_name": "erp.docs.ingest",
+          "risk_class": 1,
+          "tenant_id": "tenant_retail_01",
+          "branch_id": "branch_north",
+          "actor_sub": "manager_north_01",
+          "actor_tier": 2,
+          "obo_token_jti": "44444444-4444-4444-8444-444444444444",
+          "shadow_mode": true,
+          "idempotency_key": "idem-docs-ingest-north-001",
+          "arguments": { "doc_code_prefix": "DOC-NORTH-001", "required_tier": 2 },
+          "hitl_approval_id": null,
+          "requested_at": "2026-12-31T14:05:00.000Z"
+        }
       }
     ],
     "invalid": [
@@ -310,6 +388,24 @@
           "arguments": { "sku": "SKU-APPLE-01", "delta": -5 },
           "hitl_approval_id": null,
           "requested_at": "2026-12-27T14:05:00.000Z"
+        }
+      },
+      {
+        "name": "tier_1_attempting_docs_ingest",
+        "payload": {
+          "invocation_id": "68686868-6868-4686-8686-686868686868",
+          "tool_name": "erp.docs.ingest",
+          "risk_class": 1,
+          "tenant_id": "tenant_retail_01",
+          "branch_id": "branch_north",
+          "actor_sub": "associate_north_01",
+          "actor_tier": 1,
+          "obo_token_jti": "44444444-4444-4444-8444-444444444444",
+          "shadow_mode": true,
+          "idempotency_key": "idem-docs-ingest-t1-001",
+          "arguments": { "doc_code_prefix": "DOC-T1-001", "required_tier": 1 },
+          "hitl_approval_id": null,
+          "requested_at": "2026-12-31T14:05:00.000Z"
         }
       }
     ]
