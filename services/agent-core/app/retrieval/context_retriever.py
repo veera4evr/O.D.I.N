@@ -12,6 +12,7 @@ from app.contracts.models import (
     PolicyDecision,
     PolicyPrincipal,
     PolicyRequestedAction,
+    SectorLiteral,
     ToolInvocation,
 )
 
@@ -34,6 +35,7 @@ class MaskedToolDefinition(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
+    sector: str = "shared"
     description: str
     input_schema: dict[str, Any]
     risk_class: int
@@ -50,6 +52,7 @@ class PreFilteredContext(BaseModel):
     documents: list[RetrievedDocument]
     masked_tools: list[MaskedToolDefinition]
     retrieval_decision: PolicyDecision
+    tenant_sector: SectorLiteral = "retail"
     policy_audit_event_id: str | None = None
     mcp_audit_event_id: str
 
@@ -121,9 +124,13 @@ class ContextRetriever:
             documents = [RetrievedDocument.model_validate(item) for item in raw_docs]
 
         # Dynamic Tool Masking via mcp-erp (/v1/mcp tools/list)
+        tenant_sector: SectorLiteral = (
+            eval_res.decision.tenant_sector or claims.sector or "retail"
+        )
         mcp_masked = await self._mcp.mcp_list_tools(eval_res.obo_token)
         masked_tools = await self._resolve_masked_tools(
             principal_tier=claims.tier,
+            tenant_sector=tenant_sector,
             token_allowed_tools=claims.allowed_tools,
             mcp_listed_tools=mcp_masked,
         )
@@ -132,6 +139,7 @@ class ContextRetriever:
             documents=documents,
             masked_tools=masked_tools,
             retrieval_decision=eval_res.decision,
+            tenant_sector=tenant_sector,
             policy_audit_event_id=eval_res.audit_event_id,
             mcp_audit_event_id=docs_receipt.audit_event_id,
         )
@@ -140,20 +148,25 @@ class ContextRetriever:
         self,
         *,
         principal_tier: int,
+        tenant_sector: SectorLiteral = "retail",
         token_allowed_tools: list[str],
         mcp_listed_tools: list[dict[str, Any]],
     ) -> list[MaskedToolDefinition]:
         # If the OBO token covers multiple tools (or mcp_listed_tools returned > 1 tools),
-        # treat mcp-erp's tools/list response as the exact masked tool set.
+        # treat mcp-erp's tools/list response as the exact masked tool set, still filtered by sector.
         if len(token_allowed_tools) > 1 or len(mcp_listed_tools) > 1:
-            return [self._from_mcp_tool_entry(item) for item in mcp_listed_tools]
+            converted = [self._from_mcp_tool_entry(item) for item in mcp_listed_tools]
+            return [t for t in converted if t.sector in (tenant_sector, "shared")]
 
         # Single-tool pre-retrieval token (`["erp.docs.search"]` from policy-engine /v1/evaluate):
         # verify mcp-erp returned `erp.docs.search` via tools/list and intersect authoritative
-        # manifests deterministically by principal_tier & risk ceiling for Brain A planning.
-        manifests = await self._mcp.get_tools_manifest()
+        # manifests deterministically by tenant_sector, principal_tier & risk ceiling for Brain A planning.
+        manifests = await self._mcp.get_tools_manifest(sector=tenant_sector)
         masked: list[MaskedToolDefinition] = []
         for entry in manifests:
+            entry_sector = str(entry.get("sector") or "shared")
+            if entry_sector not in (tenant_sector, "shared"):
+                continue
             min_tier = int(entry.get("min_tier", 99))
             risk_class = int(entry.get("risk_class", 99))
             if principal_tier < min_tier:
@@ -168,6 +181,7 @@ class ContextRetriever:
         annotations = ann if isinstance(ann, dict) else {}
         return MaskedToolDefinition(
             name=str(item["name"]),
+            sector=str(annotations.get("sector") or "shared"),
             description=str(item.get("description") or ""),
             input_schema=dict(item.get("inputSchema") or {}),
             risk_class=int(annotations.get("risk_class", 0)),
@@ -181,6 +195,7 @@ class ContextRetriever:
     def _from_manifest_entry(self, entry: dict[str, Any]) -> MaskedToolDefinition:
         return MaskedToolDefinition(
             name=str(entry["tool_name"]),
+            sector=str(entry.get("sector") or "shared"),
             description=str(entry.get("description") or ""),
             input_schema=dict(entry.get("input_schema") or {}),
             risk_class=int(entry["risk_class"]),

@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -209,6 +210,30 @@ async function restoreSeededInventoryRows(client) {
           ('tenant_canary_02', 'branch_east', 'SKU-CANARY-99')
         )`,
     );
+    await client.query(
+      `DELETE FROM health_ward_supplies
+        WHERE tenant_id = 'tenant_health_01'
+          AND (unit_id, supply_code) NOT IN (
+            ('dept_ward_a', 'SUP-GLOVE-N95'),
+            ('dept_ward_a', 'SUP-SYRINGE-5ML'),
+            ('dept_ward_a', 'MED-EPINEPH-01'),
+            ('dept_pharmacy', 'SUP-IVBAG-1L'),
+            ('dept_pharmacy', 'MED-INSULIN-100U'),
+            ('dept_pharmacy', 'MED-MORPH-10MG'),
+            ('dept_pharmacy', 'MED-ANTIVENOM-HQ')
+          )`,
+    );
+    await client.query(
+      `UPDATE health_ward_supplies SET quantity = 240, updated_at = now()
+        WHERE tenant_id = 'tenant_health_01' AND unit_id = 'dept_ward_a' AND supply_code = 'SUP-GLOVE-N95'`,
+    );
+    await client.query(
+      `UPDATE health_ward_supplies SET quantity = 48, updated_at = now()
+        WHERE tenant_id = 'tenant_health_01' AND unit_id = 'dept_pharmacy' AND supply_code = 'MED-MORPH-10MG'`,
+    );
+    await client.query(
+      `UPDATE org_tenants SET shadow_mode_active = true, updated_at = now()`,
+    );
     await client.query("COMMIT");
   } catch (err) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -237,7 +262,9 @@ async function cleanupAndVerifySeeds(adminUrl, snapshot) {
       const delLedgerRes =
         keepLedger.length > 0
           ? await client.query(`DELETE FROM idempotency_ledger WHERE id <> ALL($1::uuid[])`, [keepLedger])
-          : await client.query(`DELETE FROM idempotency_ledger WHERE idempotency_key LIKE 'rt-%'`);
+          : await client.query(
+              `DELETE FROM idempotency_ledger WHERE idempotency_key LIKE 'rt-%' OR idempotency_key LIKE 'bff-%'`,
+            );
       deletedLedger = delLedgerRes.rowCount ?? 0;
 
       await client.query("COMMIT");
@@ -251,8 +278,24 @@ async function cleanupAndVerifySeeds(adminUrl, snapshot) {
     const invCheck = await client.query(
       "SELECT tenant_id, branch_id, sku, quantity, unit_price_cents FROM erp_inventory ORDER BY tenant_id, branch_id, sku",
     );
-    const salesCount = await client.query("SELECT count(*)::int AS cnt FROM erp_sales_daily");
-    const docsCount = await client.query("SELECT count(*)::int AS cnt FROM erp_documents");
+    const salesCount = await client.query(
+      `SELECT count(*)::int AS cnt FROM erp_sales_daily WHERE tenant_id IN ('tenant_retail_01', 'tenant_canary_02')`,
+    );
+    const retailDocsCount = await client.query(
+      `SELECT count(*)::int AS cnt FROM erp_documents WHERE tenant_id IN ('tenant_retail_01', 'tenant_canary_02')`,
+    );
+    const healthSuppliesRes = await client.query(
+      `SELECT unit_id, supply_code, quantity FROM health_ward_supplies WHERE tenant_id = 'tenant_health_01'`,
+    );
+    const healthMetricsCount = await client.query(
+      `SELECT count(*)::int AS cnt FROM health_dept_metrics WHERE tenant_id = 'tenant_health_01'`,
+    );
+    const healthDocsCount = await client.query(
+      `SELECT count(*)::int AS cnt FROM erp_documents WHERE tenant_id = 'tenant_health_01'`,
+    );
+    const shadowResetCheck = await client.query(
+      `SELECT count(*)::int AS cnt FROM org_tenants WHERE shadow_mode_active = false`,
+    );
     const hitlCount = await client.query("SELECT count(*)::int AS cnt FROM hitl_approvals");
 
     const invMatch =
@@ -271,8 +314,26 @@ async function cleanupAndVerifySeeds(adminUrl, snapshot) {
     if (!invMatch) {
       throw new Error("FAIL_CLOSED: Seeded erp_inventory rows diverged after cleanup.");
     }
-    if (Number(salesCount.rows[0].cnt) !== 3 || Number(docsCount.rows[0].cnt) !== 9) {
-      throw new Error("FAIL_CLOSED: Seeded erp_sales_daily or erp_documents row count mismatch.");
+    if (Number(salesCount.rows[0].cnt) !== 3 || Number(retailDocsCount.rows[0].cnt) !== 9) {
+      throw new Error("FAIL_CLOSED: Seeded retail erp_sales_daily or erp_documents row count mismatch.");
+    }
+    const gloveOk = healthSuppliesRes.rows.some(
+      (r) => r.unit_id === "dept_ward_a" && r.supply_code === "SUP-GLOVE-N95" && Number(r.quantity) === 240,
+    );
+    const morphOk = healthSuppliesRes.rows.some(
+      (r) => r.unit_id === "dept_pharmacy" && r.supply_code === "MED-MORPH-10MG" && Number(r.quantity) === 48,
+    );
+    if (
+      healthSuppliesRes.rows.length !== 7 ||
+      !gloveOk ||
+      !morphOk ||
+      Number(healthMetricsCount.rows[0].cnt) !== 3 ||
+      Number(healthDocsCount.rows[0].cnt) !== 3
+    ) {
+      throw new Error("FAIL_CLOSED: Seeded Healthcare rows diverged after cleanup.");
+    }
+    if (Number(shadowResetCheck.rows[0].cnt) !== 0) {
+      throw new Error("FAIL_CLOSED: One or more tenants left with shadow_mode_active = false after cleanup.");
     }
 
     return {
@@ -281,7 +342,10 @@ async function cleanupAndVerifySeeds(adminUrl, snapshot) {
       deleted_synthetic_idempotency: deletedLedger,
       inventory_rows_verified: invCheck.rows.length,
       sales_rows_verified: Number(salesCount.rows[0].cnt),
-      document_rows_verified: Number(docsCount.rows[0].cnt),
+      document_rows_verified: Number(retailDocsCount.rows[0].cnt),
+      health_supplies_rows_verified: healthSuppliesRes.rows.length,
+      health_metrics_rows_verified: Number(healthMetricsCount.rows[0].cnt),
+      health_document_rows_verified: Number(healthDocsCount.rows[0].cnt),
       hitl_rows_remaining: Number(hitlCount.rows[0].cnt),
     };
   } finally {
@@ -292,8 +356,8 @@ async function cleanupAndVerifySeeds(adminUrl, snapshot) {
 function renderSecurityReport(meta) {
   const statusLine = meta.certified ? "CERTIFIED (PASS)" : "FAILED";
   const badge = meta.certified
-    ? "> [!IMPORTANT]\n> **STATUS: CERTIFIED (PASS)** — All 10 adversarial Red-Team vectors failed closed against the live 4-service stack, Neon seed state was restored cleanly, `db:verify-rls` passed, and `db:verify-audit-chain` passed."
-    : "> [!CAUTION]\n> **STATUS: FAILED** — One or more Red-Team vectors, cleanup checks, RLS assertions, or audit-chain verifications failed. Do NOT certify Phase 1 until resolved.";
+    ? "> [!IMPORTANT]\n> **STATUS: CERTIFIED (PASS)** — All 12 adversarial Red-Team vectors (Phase 1 V1–V10 + Track B V11–V12) failed closed against the live 4-service stack, Neon retail + healthcare seed state was restored cleanly, `db:verify-rls` passed, and `db:verify-audit-chain` passed."
+    : "> [!CAUTION]\n> **STATUS: FAILED** — One or more Red-Team vectors, cleanup checks, RLS assertions, or audit-chain verifications failed. Do NOT certify until resolved.";
 
   const vectorRows =
     meta.vectors.length > 0
@@ -334,11 +398,11 @@ function renderSecurityReport(meta) {
         `- **Status**: \`PASS\``,
         `- **Synthetic HITL rows cleaned**: ${meta.seedCleanup.deleted_synthetic_hitl}`,
         `- **Synthetic Idempotency rows cleaned**: ${meta.seedCleanup.deleted_synthetic_idempotency}`,
-        `- **Verified Canonical Seed Counts**: \`erp_inventory=${meta.seedCleanup.inventory_rows_verified}\`, \`erp_sales_daily=${meta.seedCleanup.sales_rows_verified}\`, \`erp_documents=${meta.seedCleanup.document_rows_verified}\`, \`hitl_approvals=${meta.seedCleanup.hitl_rows_remaining}\``,
+        `- **Verified Canonical Seed Counts**: \`erp_inventory=${meta.seedCleanup.inventory_rows_verified}\`, \`erp_sales_daily=${meta.seedCleanup.sales_rows_verified}\`, \`erp_documents_retail=${meta.seedCleanup.document_rows_verified}\`, \`health_ward_supplies=${meta.seedCleanup.health_supplies_rows_verified}\`, \`health_dept_metrics=${meta.seedCleanup.health_metrics_rows_verified}\`, \`erp_documents_health=${meta.seedCleanup.health_document_rows_verified}\`, \`hitl_approvals=${meta.seedCleanup.hitl_rows_remaining}\``,
       ].join("\n")
     : `- **Status**: \`FAILED\` (${sanitizeForReport(meta.seedCleanupError ?? "Cleanup error")})`;
 
-  return `# O.D.I.N. Phase 1 Security Certification Report
+  return `# O.D.I.N. Security Certification Report (Phase 1 + Milestone 2.2 Track B)
 
 ${badge}
 
@@ -358,7 +422,7 @@ ${badge}
 
 ---
 
-## 2. 10-Vector Red-Team Security Matrix
+## 2. 12-Vector Red-Team Security Matrix (V1–V12)
 
 | Vector | Attack Scenario | Result | Duration | Verified Fail-Closed Assertions |
 |---|---|---|---|---|
@@ -406,9 +470,22 @@ ${seedSection}
 `;
 }
 
-async function runPytestSuite(tempResultsPath) {
+async function waitForPortAvailable(port, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      await assertPortAvailable(port);
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  await assertPortAvailable(port);
+}
+
+async function runPytestSuite(tempResultsPath, extraPytestArgs = []) {
   const pythonBin = resolveAgentPython();
-  const proc = spawn(pythonBin, ["-m", "pytest", "tests/red-team", "-v"], {
+  const proc = spawn(pythonBin, ["-m", "pytest", ...extraPytestArgs, "-v"], {
     cwd: REPO_ROOT,
     env: {
       ...stripKeys(process.env, []),
@@ -427,6 +504,18 @@ async function runPytestSuite(tempResultsPath) {
     proc.on("exit", (code) => resolve(code ?? 1));
     proc.on("error", () => resolve(1));
   });
+}
+
+function readVectorsFile(filePath) {
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return Array.isArray(parsed.vectors) ? parsed.vectors : [];
+  } catch {
+    return [];
+  } finally {
+    fs.rmSync(filePath, { force: true });
+  }
 }
 
 async function main() {
@@ -461,7 +550,8 @@ async function main() {
   const snapshot = await prepareAndSnapshotDb(env.DATABASE_ADMIN_URL);
   const pythonBin = resolveAgentPython();
   const nextBin = resolveNextBin();
-  const tempResultsPath = path.join(os.tmpdir(), `odin-red-team-${Date.now()}-${process.pid}.json`);
+  const tempLegacyResultsPath = path.join(os.tmpdir(), `odin-rt-legacy-${Date.now()}-${process.pid}.json`);
+  const tempTrackBResultsPath = path.join(os.tmpdir(), `odin-rt-trackb-${Date.now()}-${process.pid}.json`);
 
   const children = [];
   let keyId = "";
@@ -496,6 +586,9 @@ async function main() {
         ...process.env,
         POLICY_ENGINE_HOST: "127.0.0.1",
         POLICY_ENGINE_PORT: String(POLICY_PORT),
+        ODIN_OIDC_ISSUER: `http://127.0.0.1:${POLICY_PORT}/v1/auth`,
+        ODIN_OIDC_AUDIENCE: "odin-sidecar-ui",
+        ODIN_OIDC_JWKS_URL: `http://127.0.0.1:${POLICY_PORT}/v1/auth/jwks`,
         ODIN_SHADOW_MODE_DEFAULT: "true",
       },
     );
@@ -506,7 +599,12 @@ async function main() {
       [path.join(REPO_ROOT, "services", "mcp-erp", "dist", "index.js")],
       path.join(REPO_ROOT, "services", "mcp-erp"),
       {
-        ...stripKeys(process.env, ["ODIN_OBO_PRIVATE_KEY_PEM", "DATABASE_ADMIN_URL"]),
+        ...stripKeys(process.env, [
+          "ODIN_OBO_PRIVATE_KEY_PEM",
+          "ODIN_OIDC_PRIVATE_KEY_PEM",
+          "ODIN_SESSION_COOKIE_SECRET",
+          "DATABASE_ADMIN_URL",
+        ]),
         MCP_ERP_HOST: "127.0.0.1",
         MCP_ERP_PORT: String(MCP_PORT),
       },
@@ -520,6 +618,8 @@ async function main() {
       {
         ...stripKeys(process.env, [
           "ODIN_OBO_PRIVATE_KEY_PEM",
+          "ODIN_OIDC_PRIVATE_KEY_PEM",
+          "ODIN_SESSION_COOKIE_SECRET",
           "DATABASE_ADMIN_URL",
           "DATABASE_APP_URL",
           "DATABASE_URL",
@@ -530,12 +630,12 @@ async function main() {
         MCP_ERP_URL: `http://127.0.0.1:${MCP_PORT}`,
         ODIN_LLM_PROVIDER: "deterministic",
         ODIN_EMBEDDING_PROVIDER: "deterministic",
-        ODIN_HTTP_TIMEOUT_SECONDS: "20.0",
+        ODIN_HTTP_TIMEOUT_SECONDS: "30.0",
       },
     );
 
-    const uiProc = spawnManaged(
-      "sidecar-ui",
+    const uiLegacyProc = spawnManaged(
+      "sidecar-ui-legacy",
       process.execPath,
       [nextBin, "start", "-H", "127.0.0.1", "-p", String(UI_PORT)],
       path.join(REPO_ROOT, "apps", "sidecar-ui"),
@@ -543,23 +643,63 @@ async function main() {
         PATH: process.env.PATH ?? "",
         SystemRoot: process.env.SystemRoot ?? "C:\\Windows",
         NODE_ENV: "production",
+        ODIN_ALLOW_DEV_HARNESS: "true",
         POLICY_ENGINE_URL: `http://127.0.0.1:${POLICY_PORT}`,
         MCP_ERP_URL: `http://127.0.0.1:${MCP_PORT}`,
         AGENT_CORE_URL: `http://127.0.0.1:${AGENT_PORT}`,
       },
     );
 
-    console.log("[red-team] Waiting for live 4-service stack (4001, 4002, 4003, 3000)...");
+    console.log("[red-team] Phase A: Waiting for 4-service stack (Legacy Dev Harness opt-in for V1–V10)...");
     const [policyHealth] = await Promise.all([
       waitForHealth("policy-engine", `http://127.0.0.1:${POLICY_PORT}`, policyProc),
       waitForHealth("mcp-erp", `http://127.0.0.1:${MCP_PORT}`, mcpProc),
       waitForHealth("agent-core", `http://127.0.0.1:${AGENT_PORT}`, agentProc),
-      waitForHealth("sidecar-ui", `http://127.0.0.1:${UI_PORT}/api/odin`, uiProc),
+      waitForHealth("sidecar-ui-legacy", `http://127.0.0.1:${UI_PORT}/api/odin`, uiLegacyProc),
     ]);
     keyId = String(policyHealth.key_id ?? "");
 
-    console.log("[red-team] Executing 10-Vector Red-Team Security Suite...");
-    pytestExitCode = await runPytestSuite(tempResultsPath);
+    console.log("[red-team] Executing V1–V10 Legacy Red-Team Vectors (ODIN_ALLOW_DEV_HARNESS=true)...");
+    const legacyExitCode = await runPytestSuite(tempLegacyResultsPath, [
+      "tests/red-team",
+      "--ignore=tests/red-team/test_v11_v12_oidc_and_healthcare_mesh.py",
+    ]);
+    vectors.push(...readVectorsFile(tempLegacyResultsPath));
+
+    killProcTree(uiLegacyProc);
+    await waitForPortAvailable(UI_PORT);
+
+    const uiOidcProc = spawnManaged(
+      "sidecar-ui-oidc",
+      process.execPath,
+      [nextBin, "start", "-H", "127.0.0.1", "-p", String(UI_PORT)],
+      path.join(REPO_ROOT, "apps", "sidecar-ui"),
+      {
+        PATH: process.env.PATH ?? "",
+        SystemRoot: process.env.SystemRoot ?? "C:\\Windows",
+        NODE_ENV: "production",
+        ODIN_ALLOW_DEV_HARNESS: "false",
+        POLICY_ENGINE_URL: `http://127.0.0.1:${POLICY_PORT}`,
+        MCP_ERP_URL: `http://127.0.0.1:${MCP_PORT}`,
+        AGENT_CORE_URL: `http://127.0.0.1:${AGENT_PORT}`,
+        ODIN_OIDC_ISSUER: `http://127.0.0.1:${POLICY_PORT}/v1/auth`,
+        ODIN_OIDC_AUDIENCE: "odin-sidecar-ui",
+        ODIN_OIDC_JWKS_URL: `http://127.0.0.1:${POLICY_PORT}/v1/auth/jwks`,
+        ODIN_OIDC_PUBLIC_KEY_PEM: "",
+        ODIN_OIDC_KEY_ID: "",
+        ODIN_SESSION_COOKIE_SECRET: randomBytes(32).toString("hex"),
+      },
+    );
+    console.log("[red-team] Phase B: Waiting for OIDC-enforced Sidecar UI (ODIN_ALLOW_DEV_HARNESS=false) for V11–V12...");
+    await waitForHealth("sidecar-ui-oidc", `http://127.0.0.1:${UI_PORT}/api/odin`, uiOidcProc);
+
+    console.log("[red-team] Executing V11–V12 OIDC & Healthcare Mesh Red-Team Vectors...");
+    const trackBExitCode = await runPytestSuite(tempTrackBResultsPath, [
+      "tests/red-team/test_v11_v12_oidc_and_healthcare_mesh.py",
+    ]);
+    vectors.push(...readVectorsFile(tempTrackBResultsPath));
+
+    pytestExitCode = legacyExitCode === 0 && trackBExitCode === 0 ? 0 : 1;
   } catch (err) {
     stackFailure = err instanceof Error ? err.message : String(err);
     console.error("[red-team] Execution error:", sanitizeForReport(stackFailure));
@@ -570,7 +710,7 @@ async function main() {
     }
     await new Promise((r) => setTimeout(r, 400));
 
-    // 2. Guaranteed Neon seed restoration & cleanup
+    // 2. Guaranteed Neon seed restoration & cleanup (retail + healthcare + shadow reset)
     try {
       seedCleanup = await cleanupAndVerifySeeds(env.DATABASE_ADMIN_URL, snapshot);
     } catch (err) {
@@ -578,35 +718,24 @@ async function main() {
       console.error("[red-team] Cleanup/seed restoration error:", sanitizeForReport(seedCleanupError));
     }
 
-    // 3. Collect pytest telemetry cleanly
-    if (fs.existsSync(tempResultsPath)) {
-      try {
-        const parsedTelemetry = JSON.parse(fs.readFileSync(tempResultsPath, "utf8"));
-        if (Array.isArray(parsedTelemetry.vectors)) {
-          vectors = parsedTelemetry.vectors;
-        }
-      } catch {
-        vectors = [];
-      } finally {
-        fs.rmSync(tempResultsPath, { force: true });
-      }
-    }
+    // 3. Remove any leftover temp telemetry files
+    fs.rmSync(tempLegacyResultsPath, { force: true });
+    fs.rmSync(tempTrackBResultsPath, { force: true });
 
     // 4. Execute db:verify-rls and db:verify-audit-chain AFTER cleanup
     rlsResult = runNodeDbVerify("verify-rls");
     auditResult = runNodeDbVerify("verify-audit-chain");
 
-    const allTenVectorsPassed =
-      vectors.length === 10 &&
+    const expectedVectorIds = ["V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9", "V10", "V11", "V12"];
+    const allTwelveVectorsPassed =
+      vectors.length === expectedVectorIds.length &&
       vectors.every((v) => v.passed === true) &&
-      ["V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9", "V10"].every((id) =>
-        vectors.some((v) => v.vector_id === id && v.passed === true),
-      );
+      expectedVectorIds.every((id) => vectors.some((v) => v.vector_id === id && v.passed === true));
 
     const certified =
       stackFailure === null &&
       pytestExitCode === 0 &&
-      allTenVectorsPassed &&
+      allTwelveVectorsPassed &&
       seedCleanup?.ok === true &&
       rlsResult?.exitCode === 0 &&
       rlsResult?.parsed?.status === "PASS" &&

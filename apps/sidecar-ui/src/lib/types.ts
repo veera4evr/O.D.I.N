@@ -1,6 +1,8 @@
 export type Tier = 1 | 2 | 3;
 export type ActorTier = 0 | 1 | 2 | 3;
 export type RiskClass = 0 | 1 | 2;
+export type Sector = "retail" | "healthcare";
+export type ToolSector = Sector | "shared";
 export type DataClassification = "operational" | "branch_confidential" | "hq_restricted";
 
 export type PersonaId =
@@ -8,7 +10,8 @@ export type PersonaId =
   | "tier_2_north"
   | "tier_2_south"
   | "tier_3_hq"
-  | "canary_hq_east";
+  | "canary_hq_east"
+  | (string & {});
 
 export interface PolicyPrincipal {
   sub: string;
@@ -18,11 +21,69 @@ export interface PolicyPrincipal {
   authorized_branches?: string[];
 }
 
+export interface OrgTenantInfo {
+  readonly tenant_id: string;
+  readonly display_name: string;
+  readonly sector: Sector;
+  readonly shadow_mode_default: boolean;
+  readonly shadow_mode_active: boolean;
+}
+
+export interface OrgUnitInfo {
+  readonly unit_id: string;
+  readonly display_name: string;
+  readonly parent_unit_id: string | null;
+  readonly is_active: boolean;
+}
+
+export interface OrgChartResolution {
+  readonly tenant: OrgTenantInfo;
+  readonly units: OrgUnitInfo[];
+  readonly principal?: PolicyPrincipal;
+}
+
+export interface AuthSessionUser {
+  readonly sub: string;
+  readonly email: string;
+  readonly display_name: string;
+  readonly role_title: string;
+  readonly tenant_id: string;
+  readonly sector: Sector;
+  readonly tier: Tier;
+  readonly branch_id: string;
+  readonly authorized_branches: string[];
+  readonly exp?: number;
+}
+
+export interface AuthSessionResponse {
+  readonly authenticated: boolean;
+  readonly auth_mode: "oidc_session" | "dev_harness" | "unauthenticated";
+  readonly dev_harness_enabled: boolean;
+  readonly user: AuthSessionUser | null;
+  readonly org_chart: OrgChartResolution | null;
+  readonly audit_event_id?: string | null;
+  readonly error?: string;
+  readonly message?: string;
+}
+
+export interface DemoLoginPreset {
+  readonly id: string;
+  readonly identifier: string;
+  readonly password: string;
+  readonly shortLabel: string;
+  readonly roleTitle: string;
+  readonly sector: Sector;
+  readonly tenantId: string;
+  readonly unitId: string;
+  readonly tier: Tier;
+}
+
 export interface PersonaPreset {
   readonly id: PersonaId;
   readonly shortLabel: string;
   readonly roleTitle: string;
   readonly tierBadge: string;
+  readonly sector?: Sector;
   readonly summary: string;
   readonly principal: PolicyPrincipal;
   readonly availableBranches: readonly string[];
@@ -77,9 +138,51 @@ export interface BranchSalesSummary {
   readonly daily_records: SalesDailyRecord[];
 }
 
+export interface HealthSupplyItem {
+  readonly id: string;
+  readonly tenant_id: string;
+  readonly unit_id: string;
+  readonly supply_code: string;
+  readonly supply_name: string;
+  readonly category: "medication" | "consumable" | "diagnostic" | string;
+  readonly quantity: number;
+  readonly par_level: number;
+  readonly unit_cost: string | number;
+  readonly controlled_substance: boolean;
+  readonly required_tier: number;
+  readonly classification: string;
+  readonly updated_at: string;
+}
+
+export interface HealthDeptMetricRecord {
+  readonly id: string;
+  readonly tenant_id: string;
+  readonly unit_id: string;
+  readonly metric_date: string;
+  readonly patient_encounters: number;
+  readonly formulary_spend: number | string;
+  readonly billing_variance: number | string;
+  readonly compliance_incidents: number;
+  readonly required_tier: number;
+  readonly classification: string;
+}
+
+export interface HealthMetricsSummary {
+  readonly tenant_id: string;
+  readonly branch_id: string;
+  readonly unit_id: string;
+  readonly days_count: number;
+  readonly total_patient_encounters: number;
+  readonly total_formulary_spend: number;
+  readonly total_billing_variance: number;
+  readonly total_compliance_incidents: number;
+  readonly records?: HealthDeptMetricRecord[];
+}
+
 export interface ToolManifestItem {
   readonly tool_name: string;
   readonly version: string;
+  readonly sector?: ToolSector;
   readonly risk_class: RiskClass;
   readonly min_tier: Tier;
   readonly classification: DataClassification;
@@ -95,6 +198,8 @@ export interface ToolManifestItem {
 export interface WorkspaceSnapshot {
   readonly served_for_persona_id: string;
   readonly served_for_tenant_id: string | null;
+  readonly sector: Sector;
+  readonly org_chart?: OrgChartResolution | null;
   readonly persona: PersonaPreset;
   readonly inspect_branch_id: string;
   readonly tenant_shadow_mode: boolean;
@@ -109,6 +214,20 @@ export interface WorkspaceSnapshot {
     readonly ok: boolean;
     readonly status: number;
     readonly summaries: BranchSalesSummary[];
+    readonly error?: string;
+    readonly reason_code?: string;
+  };
+  readonly supplies?: {
+    readonly ok: boolean;
+    readonly status: number;
+    readonly items: HealthSupplyItem[];
+    readonly error?: string;
+    readonly reason_code?: string;
+  };
+  readonly metrics?: {
+    readonly ok: boolean;
+    readonly status: number;
+    readonly summary: HealthMetricsSummary | null;
     readonly error?: string;
     readonly reason_code?: string;
   };
@@ -151,6 +270,7 @@ export interface ToolExecutionSummary {
 
 export interface AgentQueryResponse {
   readonly request_id: string;
+  readonly tenant_sector?: Sector;
   readonly status:
     | "COMPLETED"
     | "SHADOW_PREVIEW"

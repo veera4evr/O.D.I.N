@@ -19,7 +19,7 @@ import {
 import { RiskGateError } from "../risk-gate/errors.js";
 import { executeRiskGatedTool } from "../risk-gate/risk-gate.js";
 import { listAuditLogsWithIntegrity } from "../store/audit-repository.js";
-import { listHitlApprovals } from "../store/erp-repository.js";
+import { getTenantSectorAndUnitCount, listHitlApprovals } from "../store/erp-repository.js";
 import {
   AuditPersistenceError,
   SYSTEM_AUDIT_BRANCH,
@@ -165,6 +165,9 @@ function buildMaskedMcpTools(claims: OboTokenClaims | null) {
         return false;
       }
       const manifest = TOOL_MANIFESTS[toolName];
+      if (claims.sector && manifest.sector !== "shared" && manifest.sector !== claims.sector) {
+        return false;
+      }
       if (claims.tier < manifest.min_tier) {
         return false;
       }
@@ -183,6 +186,7 @@ function buildMaskedMcpTools(claims: OboTokenClaims | null) {
         description: manifest.description,
         inputSchema: TOOL_ARGUMENT_SCHEMAS[toolName],
         annotations: {
+          sector: manifest.sector,
           risk_class: manifest.risk_class,
           min_tier: manifest.min_tier,
           classification: manifest.classification,
@@ -250,12 +254,28 @@ export function createMcpErpServer(deps: McpErpServerDeps): Server {
           sendJson(res, 405, { error: "METHOD_NOT_ALLOWED", verdict: "DENY" });
           return;
         }
-        const tools = (Object.keys(TOOL_MANIFESTS) as KnownToolName[]).map((toolName) => ({
-          ...TOOL_MANIFESTS[toolName],
-          input_schema: TOOL_ARGUMENT_SCHEMAS[toolName],
-        }));
+        const rawSector = parsedUrl.searchParams.get("sector");
+        if (rawSector !== null && rawSector !== "retail" && rawSector !== "healthcare") {
+          sendJson(res, 400, {
+            error: "INVALID_QUERY_PARAM",
+            message: `Invalid sector filter '${rawSector}'.`,
+            verdict: "DENY",
+          });
+          return;
+        }
+        const tools = (Object.keys(TOOL_MANIFESTS) as KnownToolName[])
+          .filter((toolName) => {
+            if (!rawSector) return true;
+            const m = TOOL_MANIFESTS[toolName];
+            return m.sector === "shared" || m.sector === rawSector;
+          })
+          .map((toolName) => ({
+            ...TOOL_MANIFESTS[toolName],
+            input_schema: TOOL_ARGUMENT_SCHEMAS[toolName],
+          }));
         sendJson(res, 200, {
           service: "mcp-erp",
+          sector: rawSector ?? "all",
           tools,
         });
         return;
@@ -407,7 +427,9 @@ export function createMcpErpServer(deps: McpErpServerDeps): Server {
         const hasReadScope =
           claims.allowed_tools.includes("erp.inventory.lookup") ||
           claims.allowed_tools.includes("erp.docs.search") ||
-          claims.allowed_tools.includes("erp.sales.summary");
+          claims.allowed_tools.includes("erp.sales.summary") ||
+          claims.allowed_tools.includes("health.supplies.lookup") ||
+          claims.allowed_tools.includes("health.metrics.summary");
         if (!hasReadScope) {
           try {
             const safeBranch = resolveSafeAuditBranch(claims);
@@ -451,6 +473,7 @@ export function createMcpErpServer(deps: McpErpServerDeps): Server {
           "HITL_SUBMITTED",
           "HITL_DECISION",
           "SECURITY_VIOLATION",
+          "AUTH_EVENT",
         ]);
         if (rawEventType !== null && !validEventTypes.has(rawEventType as AuditEventType)) {
           sendJson(res, 400, {
@@ -513,11 +536,6 @@ export function createMcpErpServer(deps: McpErpServerDeps): Server {
               : [claims.branch_id];
 
           const safeAuditBranch = resolveSafeAuditBranch(claims);
-          const expectFullTenantChain =
-            claims.tier === 3 &&
-            (claims.tenant_id === "tenant_canary_02"
-              ? rlsBranches.includes("branch_east")
-              : rlsBranches.length >= 2);
 
           const result = await deps.store.withRlsTransaction(
             {
@@ -527,6 +545,14 @@ export function createMcpErpServer(deps: McpErpServerDeps): Server {
               authorizedBranches: rlsBranches,
             },
             async (client) => {
+              const orgInfo = await getTenantSectorAndUnitCount(client, claims.tenant_id);
+              const requiredUnits = orgInfo && orgInfo.active_unit_count > 0
+                ? orgInfo.active_unit_count
+                : claims.tenant_id === "tenant_canary_02"
+                  ? 1
+                  : 2;
+              const expectFullTenantChain = claims.tier === 3 && rlsBranches.length >= requiredUnits;
+
               const auditReceipt = await deps.store.insertAuditInTx(client, {
                 tenantId: claims.tenant_id,
                 branchId: safeAuditBranch,
@@ -923,9 +949,17 @@ export function createMcpErpServer(deps: McpErpServerDeps): Server {
         }
 
         const rb = rbCheck.value;
+        const useHealthRollback =
+          rb.tool_name === "health.supplies.adjust_stock" ||
+          (!rb.tool_name &&
+            (claims.sector === "healthcare" ||
+              (claims.allowed_tools.includes("health.supplies.adjust_stock") &&
+                !claims.allowed_tools.includes("erp.inventory.rollback_adjustment"))));
         invocationPayload = {
           invocation_id: rb.invocation_id ?? randomUUID(),
-          tool_name: "erp.inventory.rollback_adjustment",
+          tool_name: useHealthRollback
+            ? "health.supplies.adjust_stock"
+            : "erp.inventory.rollback_adjustment",
           risk_class: 1,
           tenant_id: rb.tenant_id ?? claims.tenant_id,
           branch_id: rb.branch_id,
@@ -934,10 +968,16 @@ export function createMcpErpServer(deps: McpErpServerDeps): Server {
           obo_token_jti: claims.jti,
           shadow_mode: claims.shadow_mode || (rb.shadow_mode ?? false),
           idempotency_key: rb.idempotency_key,
-          arguments: {
-            target_idempotency_key: rb.target_idempotency_key,
-            reason: rb.reason,
-          },
+          arguments: useHealthRollback
+            ? {
+                action: "rollback",
+                target_idempotency_key: rb.target_idempotency_key,
+                reason: rb.reason,
+              }
+            : {
+                target_idempotency_key: rb.target_idempotency_key,
+                reason: rb.reason,
+              },
           hitl_approval_id: null,
           requested_at: now().toISOString(),
         };

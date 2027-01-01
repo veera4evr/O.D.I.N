@@ -5,6 +5,10 @@ import { loadMcpErpConfig } from "./config/env.js";
 import { createMcpErpServer } from "./server/app.js";
 import { RlsPostgresStore, type AuditHook } from "./store/rls-db.js";
 
+export * from "./adapters/adapter-registry.js";
+export * from "./adapters/healthcare-adapter.js";
+export * from "./adapters/retail-adapter.js";
+export * from "./adapters/types.js";
 export * from "./auth/obo-verifier.js";
 export * from "./risk-gate/canonical-hash.js";
 export * from "./risk-gate/errors.js";
@@ -71,6 +75,7 @@ export function createMcpErpRuntime(options?: {
     audience: config.audience,
     async close(): Promise<void> {
       server.closeIdleConnections?.();
+      server.closeAllConnections?.();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });

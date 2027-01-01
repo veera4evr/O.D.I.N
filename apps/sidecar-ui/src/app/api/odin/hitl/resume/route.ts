@@ -1,9 +1,9 @@
 import { getBackendServiceUrls } from "@/lib/server/backend-config";
 import {
+  authenticateBffRequest,
   fetchUpstreamJson,
   noStoreJson,
   parseJsonRequestBody,
-  resolvePrincipalFromBody,
 } from "@/lib/server/odin-proxy";
 
 export const dynamic = "force-dynamic";
@@ -12,8 +12,8 @@ export async function POST(request: Request): Promise<Response> {
   const parsed = await parseJsonRequestBody(request);
   if (!parsed.ok) return parsed.response;
 
-  const resolved = resolvePrincipalFromBody(parsed.data, "approver");
-  if (!resolved.ok) return resolved.response;
+  const auth = await authenticateBffRequest(request, parsed.data, { fieldName: "approver" });
+  if (!auth.ok) return auth.response;
 
   const approvalId =
     typeof parsed.data.approval_id === "string" ? parsed.data.approval_id.trim() : "";
@@ -30,7 +30,7 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const bodyPayload: Record<string, unknown> = {
-    approver: resolved.principal,
+    approver: auth.principal,
     approval_id: approvalId,
     decision: "APPROVE",
     shadow_mode: typeof parsed.data.shadow_mode === "boolean" ? parsed.data.shadow_mode : false,

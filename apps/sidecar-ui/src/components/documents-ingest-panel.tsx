@@ -265,9 +265,14 @@ export function DocumentsIngestPanel(props: DocumentsIngestPanelProps) {
               className="rounded-lg border border-white/10 bg-slate-950/85 px-2 py-1.5 font-mono text-[11px] text-slate-200 focus:border-cyan-400/50 focus:outline-none"
             >
               <option value="">default ({props.activePersona.principal.branch_id})</option>
-              <option value="branch_north">branch_north</option>
-              <option value="branch_south">branch_south</option>
-              <option value="branch_east">branch_east</option>
+              {(props.activePersona.sector === "healthcare"
+                ? ["dept_ward_a", "dept_pharmacy"]
+                : ["branch_north", "branch_south", "branch_east"]
+              ).map((unit) => (
+                <option key={unit} value={unit}>
+                  {unit}
+                </option>
+              ))}
             </select>
           </label>
         </div>

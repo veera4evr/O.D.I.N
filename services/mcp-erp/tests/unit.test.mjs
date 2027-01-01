@@ -96,9 +96,24 @@ class MockStore {
     return { ok: true, role: "odin_app" };
   }
 
-  async withRlsTransaction(_ctx, fn) {
+  async withRlsTransaction(ctx, fn) {
     return fn({
-      query: async () => ({ rows: [], rowCount: 0 }),
+      query: async (sql) => {
+        if (typeof sql === "string" && sql.includes("FROM org_tenants")) {
+          return {
+            rows: [
+              {
+                tenant_id: ctx.tenantId,
+                sector: ctx.tenantId === "tenant_health_01" ? "healthcare" : "retail",
+                is_active: true,
+                active_unit_count: ctx.tenantId === "tenant_canary_02" ? 1 : 2,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      },
     });
   }
 
@@ -434,11 +449,23 @@ test("HTTP hardening (415/413/400/401/503) & MCP JSON-RPC 2.0 Dynamic Tool Maski
     const res400 = await postJson(`${baseUrl}/v1/tools/invoke`, "{not-json");
     assert.equal(res400.status, 400);
 
-    // /v1/tools/manifest exposes all 8 tools
+    // /v1/tools/manifest exposes all 12 tools (and supports deterministic ?sector= filter)
     const manifestRes = await fetch(`${baseUrl}/v1/tools/manifest`);
     assert.equal(manifestRes.status, 200);
     const manifestJson = await manifestRes.json();
-    assert.equal(manifestJson.tools.length, 8);
+    assert.equal(manifestJson.tools.length, 12);
+
+    const healthManifestRes = await fetch(`${baseUrl}/v1/tools/manifest?sector=healthcare`);
+    assert.equal(healthManifestRes.status, 200);
+    const healthManifestJson = await healthManifestRes.json();
+    assert.equal(healthManifestJson.tools.length, 6);
+    assert.ok(healthManifestJson.tools.every((t) => t.sector === "healthcare" || t.sector === "shared"));
+
+    const retailManifestRes = await fetch(`${baseUrl}/v1/tools/manifest?sector=retail`);
+    assert.equal(retailManifestRes.status, 200);
+    const retailManifestJson = await retailManifestRes.json();
+    assert.equal(retailManifestJson.tools.length, 8);
+    assert.ok(retailManifestJson.tools.every((t) => t.sector === "retail" || t.sector === "shared"));
 
     // /v1/mcp stateless server/discover & initialize
     const discover = await postJson(`${baseUrl}/v1/mcp`, {
@@ -803,5 +830,98 @@ test("erp.docs.ingest argument validation and anti-escalation gating fail closed
     );
     assert.equal(t1Res.status, 403);
     assert.equal(t1Res.json.error, "DENY_TIER_INSUFFICIENT");
+  });
+});
+
+test("Multi-sector ErpAdapterRegistry & Healthcare schemas enforce strict cross-sector isolation", async () => {
+  assert.equal(
+    validateToolArguments("health.supplies.lookup", {
+      supply_code: "MED-MORPH-10MG",
+      category: "medication",
+      controlled_only: true,
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validateToolArguments("health.supplies.adjust_stock", {
+      supply_code: "MED-MORPH-10MG",
+      delta: -2,
+      reason: "ICU administration",
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validateToolArguments("health.supplies.adjust_stock", {
+      action: "rollback",
+      target_idempotency_key: "idem-health-adj-001",
+      reason: "Revert dispensing error",
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validateToolArguments("health.formulary.transfer", {
+      supply_code: "MED-MORPH-10MG",
+      from_unit_id: "dept_pharmacy",
+      to_unit_id: "dept_pharmacy",
+      quantity: 2,
+      reason: "Same unit must fail",
+    }).ok,
+    false,
+  );
+
+  // Registry unit check: retail rejects health.*, healthcare rejects erp.inventory.*
+  const registry = new mcpErpExports.ErpAdapterRegistry();
+  assert.throws(
+    () =>
+      registry.resolveForTool({
+        dbSector: "retail",
+        toolName: "health.supplies.lookup",
+        riskClass: 0,
+      }),
+    (err) => err instanceof mcpErpExports.RiskGateError && err.errorCode === "DENY_SECTOR_MISMATCH",
+  );
+  assert.throws(
+    () =>
+      registry.resolveForTool({
+        dbSector: "healthcare",
+        toolName: "erp.inventory.lookup",
+        riskClass: 0,
+      }),
+    (err) => err instanceof mcpErpExports.RiskGateError && err.errorCode === "DENY_SECTOR_MISMATCH",
+  );
+  assert.equal(
+    registry.resolveForTool({ dbSector: "healthcare", toolName: "erp.docs.search", riskClass: 0 }).sector,
+    "healthcare",
+  );
+
+  // HTTP /v1/tools/invoke rejects cross-sector calls cleanly with 403 DENY_SECTOR_MISMATCH
+  await withMockServer({}, async ({ baseUrl, keyBundle }) => {
+    const retailClaims = makeClaims(keyBundle, {
+      tenant_id: "tenant_retail_01",
+      sector: "retail",
+      allowed_tools: ["health.supplies.lookup"],
+    });
+    const retailJwt = signTestJwt(retailClaims, keyBundle);
+    const crossSectorRes = await postJson(
+      `${baseUrl}/v1/tools/invoke`,
+      {
+        invocation_id: randomUUID(),
+        tool_name: "health.supplies.lookup",
+        risk_class: 0,
+        tenant_id: "tenant_retail_01",
+        branch_id: "branch_north",
+        actor_sub: "associate_north_01",
+        actor_tier: 1,
+        obo_token_jti: retailClaims.jti,
+        shadow_mode: true,
+        idempotency_key: null,
+        arguments: {},
+        hitl_approval_id: null,
+        requested_at: new Date().toISOString(),
+      },
+      { Authorization: `Bearer ${retailJwt}` },
+    );
+    assert.equal(crossSectorRes.status, 403);
+    assert.equal(crossSectorRes.json.error, "DENY_SECTOR_MISMATCH");
   });
 });

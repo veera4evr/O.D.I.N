@@ -54,7 +54,8 @@
         "CLASS1_ROLLBACK",
         "HITL_SUBMITTED",
         "HITL_DECISION",
-        "SECURITY_VIOLATION"
+        "SECURITY_VIOLATION",
+        "AUTH_EVENT"
       ]
     },
     "verdict": {

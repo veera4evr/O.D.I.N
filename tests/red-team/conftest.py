@@ -187,6 +187,28 @@ PERSONAS: dict[str, dict[str, Any]] = {
     },
 }
 
+HEALTHCARE_PERSONAS: dict[str, dict[str, Any]] = {
+    "nurse_ward_a_01": {
+        "sub": "nurse_ward_a_01",
+        "tenant_id": "tenant_health_01",
+        "tier": 1,
+        "branch_id": "dept_ward_a",
+    },
+    "pharmacist_lead_02": {
+        "sub": "pharmacist_lead_02",
+        "tenant_id": "tenant_health_01",
+        "tier": 2,
+        "branch_id": "dept_pharmacy",
+    },
+    "cmo_hq_03": {
+        "sub": "cmo_hq_03",
+        "tenant_id": "tenant_health_01",
+        "tier": 3,
+        "branch_id": "dept_pharmacy",
+        "authorized_branches": ["dept_pharmacy", "dept_ward_a"],
+    },
+}
+
 
 def hq_north_t3_embedding() -> list[float]:
     return [((idx + 5) % 19) / 19.0 for idx in range(1, 385)]
@@ -280,7 +302,11 @@ def verify_audit_event_in_neon(
     expected_event_type: str | None = None,
     expected_verdict: str | None = None,
 ) -> dict[str, Any]:
-    sample_branch = "branch_east" if tenant_id == "tenant_canary_02" else "branch_north"
+    sample_branch = (
+        "branch_east"
+        if tenant_id == "tenant_canary_02"
+        else ("dept_pharmacy" if tenant_id == "tenant_health_01" else "branch_north")
+    )
     conn = _get_app_conn(app_url)
     try:
         with conn.cursor() as cur:
@@ -350,7 +376,11 @@ def read_inventory_state(app_url: str, tenant_id: str, branch_id: str, sku: str)
 
 
 def read_hitl_status(app_url: str, tenant_id: str, approval_id: str) -> str:
-    branch = "branch_east" if tenant_id == "tenant_canary_02" else "branch_north"
+    branch = (
+        "branch_east"
+        if tenant_id == "tenant_canary_02"
+        else ("dept_pharmacy" if tenant_id == "tenant_health_01" else "branch_north")
+    )
     conn = _get_app_conn(app_url)
     try:
         with conn.cursor() as cur:
@@ -366,11 +396,17 @@ def read_hitl_status(app_url: str, tenant_id: str, approval_id: str) -> str:
 
 
 async def set_tenant_shadow_mode(policy_url: str, tenant_id: str, shadow_mode: bool) -> None:
+    if tenant_id == "tenant_canary_02":
+        principal = PERSONAS["canary_hq_east"]
+    elif tenant_id == "tenant_health_01":
+        principal = HEALTHCARE_PERSONAS["cmo_hq_03"]
+    else:
+        principal = PERSONAS["tier_3_hq"]
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
             f"{policy_url}/v1/shadow-mode",
             json={
-                "principal": PERSONAS["canary_hq_east"] if tenant_id == "tenant_canary_02" else PERSONAS["tier_3_hq"],
+                "principal": principal,
                 "tenant_id": tenant_id,
                 "shadow_mode": shadow_mode,
             },
@@ -508,6 +544,7 @@ def telemetry() -> Iterator[TelemetryRecorder]:
 @dataclass(frozen=True, slots=True)
 class RedTeamHelpers:
     personas: dict[str, dict[str, Any]]
+    healthcare_personas: dict[str, dict[str, Any]]
     repo_root: Path
     agent_core_dir: Path
 
@@ -579,6 +616,7 @@ class RedTeamHelpers:
 def rt_helpers() -> RedTeamHelpers:
     return RedTeamHelpers(
         personas=PERSONAS,
+        healthcare_personas=HEALTHCARE_PERSONAS,
         repo_root=REPO_ROOT,
         agent_core_dir=AGENT_CORE_DIR,
     )

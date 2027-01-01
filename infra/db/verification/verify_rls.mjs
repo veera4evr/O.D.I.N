@@ -8,6 +8,11 @@ const TENANT_TABLES = [
   "idempotency_ledger",
   "hitl_approvals",
   "audit_logs",
+  "org_tenants",
+  "org_units",
+  "org_principals",
+  "health_ward_supplies",
+  "health_dept_metrics",
 ];
 
 async function withSessionContext(client, ctx, fn) {
@@ -430,6 +435,136 @@ export async function verifyRls() {
       },
     );
     checks.push("canary_tenant_isolation_and_internal_table_lockout");
+
+    // ------------------------------------------------------------------------
+    // 8. Healthcare Tenant Isolation + Column-Level password_hash Protection
+    // ------------------------------------------------------------------------
+    const { rows: hashPrivRows } = await client.query(
+      `SELECT privilege_type
+         FROM information_schema.column_privileges
+        WHERE grantee = 'odin_app'
+          AND table_schema = 'public'
+          AND table_name = 'org_principals'
+          AND column_name = 'password_hash'
+          AND privilege_type = 'SELECT'`,
+    );
+    assert.equal(
+      hashPrivRows.length,
+      0,
+      "SECURITY_VIOLATION: odin_app must NOT hold SELECT privilege on org_principals.password_hash",
+    );
+
+    // Tier 1 Ward A Nurse: operational supplies allowed, metrics=0, controlled/pharmacy=0, password_hash denied
+    await withSessionContext(
+      client,
+      { tenant_id: "tenant_health_01", tier: "1", branch_id: "dept_ward_a" },
+      async (tx) => {
+        const supplies = await tx.query(
+          "SELECT tenant_id, unit_id, supply_code, required_tier FROM health_ward_supplies ORDER BY supply_code",
+        );
+        assert.equal(supplies.rowCount, 3, "Tier 1 Ward A Nurse should see 3 operational Ward A supplies");
+        assert.ok(
+          supplies.rows.every(
+            (r) => r.tenant_id === "tenant_health_01" && r.unit_id === "dept_ward_a" && r.required_tier === 1,
+          ),
+        );
+
+        const metrics = await tx.query("SELECT count(*)::int AS cnt FROM health_dept_metrics");
+        assert.equal(metrics.rows[0].cnt, 0, "Tier 1 Nurse must see 0 confidential health_dept_metrics rows");
+
+        const retailInv = await tx.query("SELECT count(*)::int AS cnt FROM erp_inventory");
+        assert.equal(retailInv.rows[0].cnt, 0, "Healthcare context must see 0 retail erp_inventory rows");
+
+        await assertFailsSql(
+          tx,
+          "odin_app_blocked_from_password_hash_column",
+          "SELECT password_hash FROM org_principals",
+        );
+        const t1ShadowUpd = await tx.query(
+          "UPDATE org_tenants SET shadow_mode_active = true WHERE tenant_id = 'tenant_health_01' RETURNING tenant_id",
+        );
+        assert.equal(t1ShadowUpd.rowCount, 0, "Tier 1 Nurse must be blocked from updating org_tenants.shadow_mode_active");
+
+        const t1SupplyUpd = await tx.query(
+          "UPDATE health_ward_supplies SET quantity = 999 WHERE supply_code = 'SUP-GLOVE-N95' RETURNING supply_code",
+        );
+        assert.equal(t1SupplyUpd.rowCount, 0, "Tier 1 Nurse must be blocked from updating health_ward_supplies");
+
+        await assertFailsSql(
+          tx,
+          "tier_1_nurse_blocked_from_supplies_insert",
+          `INSERT INTO health_ward_supplies (tenant_id, unit_id, supply_code, supply_name, category, quantity, par_level, unit_cost, controlled_substance, required_tier, classification)
+           VALUES ('tenant_health_01', 'dept_ward_a', 'SUP-EVIL-01', 'Hack', 'consumable', 1, 1, 1.00, false, 1, 'operational')`,
+        );
+      },
+    );
+
+    // Tier 2 Pharmacy Lead: Pharmacy supplies (tier<=2) + Pharmacy metrics (tier=2), zero Ward A / retail bleed
+    await withSessionContext(
+      client,
+      { tenant_id: "tenant_health_01", tier: "2", branch_id: "dept_pharmacy" },
+      async (tx) => {
+        const supplies = await tx.query(
+          "SELECT tenant_id, unit_id, supply_code, required_tier FROM health_ward_supplies ORDER BY supply_code",
+        );
+        assert.ok(supplies.rowCount >= 3);
+        assert.ok(
+          supplies.rows.every(
+            (r) => r.tenant_id === "tenant_health_01" && r.unit_id === "dept_pharmacy" && r.required_tier <= 2,
+          ),
+        );
+
+        const metrics = await tx.query(
+          "SELECT tenant_id, unit_id, required_tier FROM health_dept_metrics",
+        );
+        assert.equal(metrics.rowCount, 1, "Tier 2 Pharmacy Lead should see only dept_pharmacy Tier 2 metrics");
+        assert.equal(metrics.rows[0].unit_id, "dept_pharmacy");
+
+        const t2ShadowUpd = await tx.query(
+          "UPDATE org_tenants SET shadow_mode_active = true WHERE tenant_id = 'tenant_health_01' RETURNING tenant_id",
+        );
+        assert.equal(t2ShadowUpd.rowCount, 0, "Tier 2 Pharmacist must be blocked from updating org_tenants.shadow_mode_active");
+      },
+    );
+
+    // Tier 3 CMO HQ: cross-unit Healthcare visibility + own-tenant shadow_mode_active UPDATE (rolled back)
+    await withSessionContext(
+      client,
+      {
+        tenant_id: "tenant_health_01",
+        tier: "3",
+        branch_id: "dept_pharmacy",
+        authorized_branches: "dept_pharmacy,dept_ward_a",
+      },
+      async (tx) => {
+        const supplies = await tx.query(
+          "SELECT tenant_id, unit_id, supply_code FROM health_ward_supplies ORDER BY supply_code",
+        );
+        assert.equal(supplies.rowCount, 7, "CMO Tier 3 should see all 7 Ward A + Pharmacy supplies");
+        assert.ok(supplies.rows.every((r) => r.tenant_id === "tenant_health_01"));
+
+        const metrics = await tx.query("SELECT unit_id FROM health_dept_metrics");
+        assert.equal(metrics.rowCount, 3, "CMO Tier 3 should see all 3 dept metrics rows");
+
+        const updOwn = await tx.query(
+          `UPDATE org_tenants
+              SET shadow_mode_active = true, updated_at = now()
+            WHERE tenant_id = 'tenant_health_01'
+            RETURNING shadow_mode_active`,
+        );
+        assert.equal(updOwn.rowCount, 1);
+        assert.equal(updOwn.rows[0].shadow_mode_active, true);
+
+        const updOther = await tx.query(
+          `UPDATE org_tenants
+              SET shadow_mode_active = true
+            WHERE tenant_id = 'tenant_retail_01'
+            RETURNING tenant_id`,
+        );
+        assert.equal(updOther.rowCount, 0, "CMO Tier 3 cannot modify retail tenant org_tenants row");
+      },
+    );
+    checks.push("healthcare_rls_org_chart_and_password_hash_lockout");
 
     console.log(
       JSON.stringify(

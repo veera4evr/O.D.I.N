@@ -273,3 +273,36 @@ class PolicyClient:
             token_claims=claims,
             audit_event_id=audit_event_id,
         )
+
+    async def resolve_org_chart(self, principal: PolicyPrincipal) -> dict[str, Any]:
+        payload = {"principal": serialize_policy_principal(principal)}
+        try:
+            resp = await self._http.post(
+                f"{self._base_url}/v1/org-chart/resolve",
+                json=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=self._config.http_timeout_seconds,
+            )
+        except httpx.HTTPError as exc:
+            raise PolicyClientError(503, "POLICY_ENGINE_UNREACHABLE", str(exc)) from exc
+
+        try:
+            raw = resp.json()
+        except ValueError as exc:
+            raise PolicyClientError(
+                503,
+                "POLICY_ENGINE_INVALID_RESPONSE",
+                "Malformed JSON from policy-engine /v1/org-chart/resolve.",
+            ) from exc
+
+        if not isinstance(raw, dict):
+            raise PolicyClientError(503, "POLICY_ENGINE_INVALID_RESPONSE", "Expected JSON object.")
+
+        if resp.status_code != 200:
+            raise PolicyClientError(
+                resp.status_code,
+                str(raw.get("reason_code") or raw.get("error") or "ORG_CHART_RESOLVE_FAILED"),
+                str(raw.get("message") or f"policy-engine returned HTTP {resp.status_code}"),
+            )
+
+        return raw

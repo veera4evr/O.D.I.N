@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from app.planner.models import PlannerPlan
 from app.retrieval.context_retriever import MaskedToolDefinition, RetrievedDocument
@@ -30,6 +30,7 @@ class PlannerBrain:
         masked_tools: list[MaskedToolDefinition],
         documents: list[RetrievedDocument],
         prompt_injection_detected: bool,
+        tenant_sector: Literal["retail", "healthcare"] = "retail",
     ) -> PlannerPlan:
         return await self._llm.generate_plan(
             query=query,
@@ -41,4 +42,5 @@ class PlannerBrain:
             masked_tools=masked_tools,
             documents=documents,
             prompt_injection_detected=prompt_injection_detected,
+            tenant_sector=tenant_sector,
         )

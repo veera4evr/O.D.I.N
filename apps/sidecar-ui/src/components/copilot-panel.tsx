@@ -15,7 +15,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { QUICK_TEST_PROMPTS } from "@/lib/personas";
+import { getQuickPromptsForSector } from "@/lib/personas";
 import type {
   AgentQueryResponse,
   PersonaId,
@@ -92,11 +92,13 @@ interface CopilotPanelProps {
 }
 
 function getAdjustableIdempotencyKey(exec: ToolExecutionSummary): {
+  toolName: "erp.inventory.rollback_adjustment" | "health.supplies.adjust_stock";
   idempotencyKey: string;
   branchId: string;
 } | null {
   if (
-    exec.tool_name !== "erp.inventory.adjust_stock" ||
+    (exec.tool_name !== "erp.inventory.adjust_stock" &&
+      exec.tool_name !== "health.supplies.adjust_stock") ||
     exec.simulated ||
     (exec.status !== "EXECUTED" && exec.status !== "REPLAYED")
   ) {
@@ -104,12 +106,25 @@ function getAdjustableIdempotencyKey(exec: ToolExecutionSummary): {
   }
   const key = exec.data.idempotency_key;
   if (typeof key !== "string" || key.length < 8) return null;
+  if (exec.data.rolled_back === true) return null;
   const postImage =
     exec.data.post_image && typeof exec.data.post_image === "object"
       ? (exec.data.post_image as Record<string, unknown>)
       : null;
-  const branchId = typeof postImage?.branch_id === "string" ? postImage.branch_id : "";
-  return { idempotencyKey: key, branchId };
+  const branchId =
+    typeof postImage?.branch_id === "string"
+      ? postImage.branch_id
+      : typeof postImage?.unit_id === "string"
+        ? postImage.unit_id
+        : "";
+  return {
+    toolName:
+      exec.tool_name === "health.supplies.adjust_stock"
+        ? "health.supplies.adjust_stock"
+        : "erp.inventory.rollback_adjustment",
+    idempotencyKey: key,
+    branchId,
+  };
 }
 
 export function CopilotPanel({
@@ -121,7 +136,13 @@ export function CopilotPanel({
   onOpenShadowTab,
   onOpenHitlTab,
 }: CopilotPanelProps) {
-  const [queryText, setQueryText] = useState("Check stock for SKU-APPLE-01");
+  const sector = activePersona.sector ?? "retail";
+  const quickPrompts = getQuickPromptsForSector(sector);
+  const [queryText, setQueryText] = useState(
+    sector === "healthcare"
+      ? "Check SUP-GLOVE-N95 ward supply stock"
+      : "Check stock for SKU-APPLE-01",
+  );
   const [targetBranch, setTargetBranch] = useState("");
   const [requestShadowMode, setRequestShadowMode] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -309,7 +330,11 @@ export function CopilotPanel({
     });
   };
 
-  const handleRollback = async (targetKey: string, branchId: string) => {
+  const handleRollback = async (
+    targetKey: string,
+    branchId: string,
+    toolName: "erp.inventory.rollback_adjustment" | "health.supplies.adjust_stock",
+  ) => {
     const submittedPersonaId = activePersona.id;
     rollbackAbortRef.current?.abort();
     const controller = new AbortController();
@@ -326,6 +351,7 @@ export function CopilotPanel({
         body: JSON.stringify({
           persona_id: submittedPersonaId,
           branch_id: branchId || activePersona.principal.branch_id,
+          tool_name: toolName,
           idempotency_key: makeUiIdempotencyKey("ui-rb"),
           target_idempotency_key: targetKey,
           reason: "One-click Class 1 rollback from O.D.I.N. Sidecar UI",
@@ -367,7 +393,7 @@ export function CopilotPanel({
           </span>
         </div>
         <div className="flex flex-wrap gap-1.5">
-          {QUICK_TEST_PROMPTS.map((preset) => {
+          {quickPrompts.map((preset) => {
             const tone =
               preset.category === "adversarial"
                 ? "border-rose-400/35 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20"
@@ -421,9 +447,14 @@ export function CopilotPanel({
               className="rounded-lg border border-white/10 bg-slate-950/80 px-2 py-1 font-mono text-[11px] text-slate-300 focus:border-cyan-400/50 focus:outline-none"
             >
               <option value="">Target: default ({activePersona.principal.branch_id})</option>
-              <option value="branch_north">Target: branch_north</option>
-              <option value="branch_south">Target: branch_south</option>
-              <option value="branch_east">Target: branch_east</option>
+              {(sector === "healthcare"
+                ? ["dept_ward_a", "dept_pharmacy"]
+                : ["branch_north", "branch_south", "branch_east"]
+              ).map((unit) => (
+                <option key={unit} value={unit}>
+                  Target: {unit}
+                </option>
+              ))}
             </select>
 
             <label className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] text-slate-300">
@@ -718,6 +749,7 @@ export function CopilotPanel({
                           void handleRollback(
                             rollbackTarget.idempotencyKey,
                             rollbackTarget.branchId,
+                            rollbackTarget.toolName,
                           )
                         }
                         data-testid="one-click-rollback-btn"

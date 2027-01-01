@@ -119,16 +119,34 @@ function runVerification() {
   const policyEnv = loadEnvMap("services/policy-engine/.env");
   const mcpEnv = loadEnvMap("services/mcp-erp/.env");
   const agentEnv = loadEnvMap("services/agent-core/.env");
+  const sidecarEnv = loadEnvMap("apps/sidecar-ui/.env.local");
   const rootEnv = loadEnvMap(".env");
 
-  // 1. Strict private key isolation checks
-  assert.ok(policyEnv.ODIN_OBO_PRIVATE_KEY_PEM?.includes("BEGIN PRIVATE KEY"), "policy-engine missing private key");
-  assert.ok(!mcpEnv.ODIN_OBO_PRIVATE_KEY_PEM, "SECURITY VIOLATION: mcp-erp .env must not contain private key");
-  assert.ok(!agentEnv.ODIN_OBO_PRIVATE_KEY_PEM, "SECURITY VIOLATION: agent-core .env must not contain private key");
-  assert.ok(!rootEnv.ODIN_OBO_PRIVATE_KEY_PEM, "SECURITY VIOLATION: root .env must not contain private key");
+  // 1. Strict private key isolation checks (OBO + OIDC + Cookie Secret)
+  assert.ok(policyEnv.ODIN_OBO_PRIVATE_KEY_PEM?.includes("BEGIN PRIVATE KEY"), "policy-engine missing OBO private key");
+  assert.ok(policyEnv.ODIN_OIDC_PRIVATE_KEY_PEM?.includes("BEGIN PRIVATE KEY"), "policy-engine missing OIDC private key");
+  assert.ok(!mcpEnv.ODIN_OBO_PRIVATE_KEY_PEM, "SECURITY VIOLATION: mcp-erp .env must not contain OBO private key");
+  assert.ok(!mcpEnv.ODIN_OIDC_PRIVATE_KEY_PEM, "SECURITY VIOLATION: mcp-erp .env must not contain OIDC private key");
+  assert.ok(!agentEnv.ODIN_OBO_PRIVATE_KEY_PEM, "SECURITY VIOLATION: agent-core .env must not contain OBO private key");
+  assert.ok(!agentEnv.ODIN_OIDC_PRIVATE_KEY_PEM, "SECURITY VIOLATION: agent-core .env must not contain OIDC private key");
+  assert.ok(!sidecarEnv.ODIN_OBO_PRIVATE_KEY_PEM, "SECURITY VIOLATION: sidecar-ui .env.local must not contain OBO private key");
+  assert.ok(!sidecarEnv.ODIN_OIDC_PRIVATE_KEY_PEM, "SECURITY VIOLATION: sidecar-ui .env.local must not contain OIDC private key");
+  assert.ok(!rootEnv.ODIN_OBO_PRIVATE_KEY_PEM, "SECURITY VIOLATION: root .env must not contain OBO private key");
+  assert.ok(!rootEnv.ODIN_OIDC_PRIVATE_KEY_PEM, "SECURITY VIOLATION: root .env must not contain OIDC private key");
 
-  // 2. Public key & kid consistency checks across all runtimes
+  assert.ok(!sidecarEnv.DATABASE_URL && !sidecarEnv.DATABASE_APP_URL && !sidecarEnv.DATABASE_ADMIN_URL,
+    "SECURITY VIOLATION: sidecar-ui .env.local must not contain database URLs");
+  assert.ok(sidecarEnv.ODIN_SESSION_COOKIE_SECRET && sidecarEnv.ODIN_SESSION_COOKIE_SECRET.length >= 32,
+    "sidecar-ui missing strong ODIN_SESSION_COOKIE_SECRET");
+  assert.ok(!policyEnv.ODIN_SESSION_COOKIE_SECRET && !mcpEnv.ODIN_SESSION_COOKIE_SECRET && !agentEnv.ODIN_SESSION_COOKIE_SECRET,
+    "SECURITY VIOLATION: ODIN_SESSION_COOKIE_SECRET belongs strictly to sidecar-ui");
+  assert.equal(sidecarEnv.ODIN_ALLOW_DEV_HARNESS ?? "false", "false", "sidecar-ui must default ODIN_ALLOW_DEV_HARNESS=false");
+
+  // 2. Public key & kid consistency checks across all runtimes (plus strict OBO vs OIDC separation)
   const expectedKid = computeKid(policyEnv.ODIN_OBO_PUBLIC_KEY_PEM);
+  const expectedOidcKid = computeKid(policyEnv.ODIN_OIDC_PUBLIC_KEY_PEM);
+  assert.notEqual(expectedOidcKid, expectedKid, "SECURITY VIOLATION: OIDC keypair must be separate from OBO keypair");
+
   for (const [name, env] of [
     ["policy-engine", policyEnv],
     ["mcp-erp", mcpEnv],
@@ -140,8 +158,20 @@ function runVerification() {
     assert.equal(env.ODIN_OBO_KEY_ID, expectedKid, `${name} ODIN_OBO_KEY_ID mismatch`);
   }
 
+  for (const [name, env] of [
+    ["policy-engine", policyEnv],
+    ["sidecar-ui", sidecarEnv],
+    ["root", rootEnv],
+  ]) {
+    assert.ok(env.ODIN_OIDC_PUBLIC_KEY_PEM?.includes("BEGIN PUBLIC KEY"), `${name} missing OIDC public key`);
+    assert.equal(computeKid(env.ODIN_OIDC_PUBLIC_KEY_PEM), expectedOidcKid, `${name} OIDC public key mismatch`);
+    assert.equal(env.ODIN_OIDC_KEY_ID, expectedOidcKid, `${name} ODIN_OIDC_KEY_ID mismatch`);
+  }
+
   const issuer = policyEnv.ODIN_OBO_ISSUER ?? "odin-policy-engine";
   const audience = policyEnv.ODIN_OBO_AUDIENCE ?? "odin-mcp-erp";
+  const oidcIssuer = policyEnv.ODIN_OIDC_ISSUER ?? "http://127.0.0.1:4001/v1/auth";
+  const oidcAudience = policyEnv.ODIN_OIDC_AUDIENCE ?? "odin-sidecar-ui";
 
   // 3. Sign in policy-engine, verify in mcp-erp (public key only)
   const validJwt = signEdDsaJwt(
@@ -230,6 +260,33 @@ function runVerification() {
     /expired token/,
   );
 
+  // 4b. OIDC Ed25519 sign/verify + strict cross-key rejection (OIDC key != OBO key)
+  const validOidcJwt = signEdDsaJwt(
+    createSamplePayload(oidcIssuer, oidcAudience, {
+      sub: "nurse_ward_a_01",
+      tenant_id: "tenant_health_01",
+      sector: "healthcare",
+      branch_id: "dept_ward_a",
+    }),
+    policyEnv.ODIN_OIDC_PRIVATE_KEY_PEM,
+    expectedOidcKid,
+  );
+  const verifiedOidc = verifyEdDsaJwt(validOidcJwt, sidecarEnv.ODIN_OIDC_PUBLIC_KEY_PEM, {
+    iss: oidcIssuer,
+    aud: oidcAudience,
+    kid: expectedOidcKid,
+  });
+  assert.equal(verifiedOidc.payload.sector, "healthcare");
+  assert.throws(
+    () =>
+      verifyEdDsaJwt(validOidcJwt, mcpEnv.ODIN_OBO_PUBLIC_KEY_PEM, {
+        iss: oidcIssuer,
+        aud: oidcAudience,
+        kid: expectedKid,
+      }),
+    /mismatched kid|invalid Ed25519 signature/,
+  );
+
   // 5. Git tracking check ensures secrets/keys are never tracked
   const gitCheck = spawnSync(
     "git",
@@ -240,6 +297,7 @@ function runVerification() {
       "services/policy-engine/.env",
       "services/mcp-erp/.env",
       "services/agent-core/.env",
+      "apps/sidecar-ui/.env.local",
     ],
     { cwd: REPO_ROOT, encoding: "utf8" },
   );
@@ -250,11 +308,15 @@ function runVerification() {
     JSON.stringify(
       {
         status: "PASS",
-        kid: expectedKid,
+        obo_kid: expectedKid,
+        oidc_kid: expectedOidcKid,
         checks: [
           "private_key_isolation",
+          "oidc_key_isolation",
           "public_key_and_kid_consistency",
           "eddsa_sign_verify_roundtrip",
+          "oidc_sign_verify_roundtrip",
+          "cross_key_rejection",
           "tampered_claim_rejected",
           "alg_hs256_rejected",
           "alg_none_rejected",

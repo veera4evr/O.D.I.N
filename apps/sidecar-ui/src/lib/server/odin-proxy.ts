@@ -1,10 +1,16 @@
 import "server-only";
 import { NextResponse } from "next/server";
-import { resolvePersonaPreset } from "@/lib/personas";
-import type { PolicyPrincipal, Tier } from "@/lib/types";
-import { getBackendServiceUrls } from "./backend-config";
+import { PHASE1_PERSONAS, resolvePersonaPreset } from "@/lib/personas";
+import type { AuthSessionUser, PolicyPrincipal, Tier } from "@/lib/types";
+import { getBackendServiceUrls, isDevHarnessEnabled } from "./backend-config";
+import {
+  extractSessionCookie,
+  toPolicyPrincipal,
+  verifyOidcIdToken,
+  verifySignedSessionCookieValue,
+} from "./oidc-session";
 
-const DEFAULT_UPSTREAM_TIMEOUT_MS = 15_000;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000;
 
 export const NO_STORE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   "Cache-Control": "no-store, no-cache, must-revalidate",
@@ -12,10 +18,17 @@ export const NO_STORE_HEADERS: Readonly<Record<string, string>> = Object.freeze(
   "X-Content-Type-Options": "nosniff",
 });
 
-export function noStoreJson(body: unknown, status = 200): NextResponse {
+export function noStoreJson(
+  body: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): NextResponse {
   return NextResponse.json(body, {
     status,
-    headers: { ...NO_STORE_HEADERS },
+    headers: {
+      ...NO_STORE_HEADERS,
+      ...(extraHeaders ?? {}),
+    },
   });
 }
 
@@ -187,6 +200,147 @@ export function resolvePersonaFromHeader(
   return { ok: true, principal: preset.principal, personaId: preset.id };
 }
 
+export type AuthenticatedBffContext =
+  | {
+      readonly ok: true;
+      readonly authMode: "oidc_session" | "oidc_bearer" | "dev_harness";
+      readonly principal: PolicyPrincipal;
+      readonly personaId: string;
+      readonly user: AuthSessionUser | null;
+    }
+  | {
+      readonly ok: false;
+      readonly response: NextResponse;
+    };
+
+/**
+ * Fail-closed BFF authentication resolver:
+ * 1. If signed `odin_session` cookie is present -> verify HMAC + exp; tamper returns 401 unconditionally.
+ * 2. Else if `Authorization: Bearer <oidc_jwt>` is present -> verify EdDSA/RS256/ES256 OIDC JWT.
+ * 3. Else if `ODIN_ALLOW_DEV_HARNESS=true` -> fall back to explicit legacy Dev Identity Harness.
+ * 4. Otherwise -> fail closed 401 UNAUTHENTICATED.
+ */
+export async function authenticateBffRequest(
+  request: Request,
+  body?: Record<string, unknown>,
+  options?: {
+    readonly fieldName?: "principal" | "approver";
+    readonly allowPersonaInBody?: boolean;
+  },
+): Promise<AuthenticatedBffContext> {
+  const rawCookie = extractSessionCookie(request);
+  if (rawCookie !== null) {
+    const verifiedUser = verifySignedSessionCookieValue(rawCookie);
+    if (!verifiedUser) {
+      return {
+        ok: false,
+        response: noStoreJson(
+          {
+            error: "AUTH_INVALID_SESSION",
+            verdict: "DENY",
+            reason_code: "DENY_INVALID_TOKEN",
+            message: "Invalid or expired O.D.I.N. session cookie.",
+          },
+          401,
+        ),
+      };
+    }
+    return {
+      ok: true,
+      authMode: "oidc_session",
+      principal: toPolicyPrincipal(verifiedUser),
+      personaId: verifiedUser.sub,
+      user: verifiedUser,
+    };
+  }
+
+  const authHeader = request.headers.get("authorization");
+  if (authHeader && /^Bearer\s+([^\s]+)$/i.test(authHeader.trim())) {
+    const match = /^Bearer\s+([^\s]+)$/i.exec(authHeader.trim());
+    try {
+      const verifiedUser = await verifyOidcIdToken(match?.[1] ?? "");
+      return {
+        ok: true,
+        authMode: "oidc_bearer",
+        principal: toPolicyPrincipal(verifiedUser),
+        personaId: verifiedUser.sub,
+        user: verifiedUser,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        response: noStoreJson(
+          {
+            error: "AUTH_INVALID_TOKEN",
+            verdict: "DENY",
+            reason_code: "DENY_INVALID_TOKEN",
+            message: err instanceof Error ? err.message : "Invalid OIDC Bearer token.",
+          },
+          401,
+        ),
+      };
+    }
+  }
+
+  if (!isDevHarnessEnabled()) {
+    return {
+      ok: false,
+      response: noStoreJson(
+        {
+          error: "UNAUTHENTICATED",
+          verdict: "DENY",
+          reason_code: "DENY_INVALID_TOKEN",
+          message: "Authentication required. Sign in via /api/odin/auth/login (Dev Harness disabled).",
+        },
+        401,
+      ),
+    };
+  }
+
+  // Legacy Phase 1 Dev Identity Harness (explicit opt-in ODIN_ALLOW_DEV_HARNESS=true only)
+  const rawHeader = request.headers.get("x-odin-persona-id");
+  if (rawHeader !== null) {
+    const headerRes = resolvePersonaFromHeader(request);
+    if (!headerRes.ok) return headerRes;
+    const preset = PHASE1_PERSONAS.find((p) => p.id === headerRes.personaId) ?? null;
+    return {
+      ok: true,
+      authMode: "dev_harness",
+      principal: headerRes.principal,
+      personaId: headerRes.personaId,
+      user: preset
+        ? {
+            sub: preset.principal.sub,
+            email: `${preset.principal.sub}@retail.odin.local`,
+            display_name: preset.shortLabel,
+            role_title: preset.roleTitle,
+            tenant_id: preset.principal.tenant_id ?? "tenant_retail_01",
+            sector: preset.sector ?? "retail",
+            tier: preset.principal.tier ?? 1,
+            branch_id: preset.principal.branch_id ?? "branch_north",
+            authorized_branches:
+              preset.principal.authorized_branches ??
+              (preset.principal.branch_id ? [preset.principal.branch_id] : ["branch_north"]),
+          }
+        : null,
+    };
+  }
+
+  if (body && options?.allowPersonaInBody !== false) {
+    const bodyRes = resolvePrincipalFromBody(body, options?.fieldName ?? "principal");
+    if (!bodyRes.ok) return bodyRes;
+    return {
+      ok: true,
+      authMode: "dev_harness",
+      principal: bodyRes.principal,
+      personaId: bodyRes.personaId ?? bodyRes.principal.sub,
+      user: null,
+    };
+  }
+
+  return resolvePersonaFromHeader(request) as AuthenticatedBffContext;
+}
+
 export interface UpstreamJsonResult {
   readonly ok: boolean;
   readonly status: number;
@@ -316,7 +470,12 @@ export interface MintedOboReadSession {
 
 export async function evaluateOboToolSession(params: {
   readonly principal: PolicyPrincipal;
-  readonly toolName: "erp.inventory.lookup" | "erp.sales.summary";
+  readonly toolName:
+    | "erp.inventory.lookup"
+    | "erp.sales.summary"
+    | "erp.docs.search"
+    | "health.supplies.lookup"
+    | "health.metrics.summary";
   readonly targetBranchId?: string | null;
   readonly shadowMode?: boolean;
 }): Promise<MintedOboReadSession> {

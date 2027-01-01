@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
 import pg from "pg";
+import { createPgClient, loadDbEnv } from "../../../infra/db/scripts/db.mjs";
 import { createPolicyEngineRuntime } from "../../policy-engine/dist/index.js";
 import { loadMcpErpConfig } from "../dist/config/env.js";
 import {
@@ -797,7 +798,7 @@ test("Live Neon integration: all 7 tools, RLS pre-filter, Shadow Mode, Class 1 r
       }),
       { Authorization: `Bearer ${t2StageXferEval.json.obo_token}` },
     );
-    assert.equal(stagedXfer.status, 202);
+    assert.equal(stagedXfer.status, 202, JSON.stringify(stagedXfer.json));
     assert.equal(stagedXfer.json.data.shadow_diff.before.to_branch.rls_redacted, true);
     auditCheckList.push({ tenantId: "tenant_retail_01", eventId: stagedXfer.json.audit_event_id });
 
@@ -1248,6 +1249,349 @@ test("Live Neon erp.docs.ingest: Shadow SAVEPOINT, anti-escalation, no-overwrite
     assert.deepEqual(rbRes.json.data.deleted_doc_codes, [hqDocCode]);
   } finally {
     await cleanupSyntheticDocs();
+    await dbClient.end();
+    await mcpRuntime.close();
+    await policyRuntime.close();
+  }
+});
+
+test("Live Neon Healthcare Adapter Mesh: Class 0/1/2, Rollback, HITL SoD, and Cross-Sector Denial", async () => {
+  const runTag = randomUUID().slice(0, 8);
+  const config = loadMcpErpConfig();
+
+  const policyRuntime = createPolicyEngineRuntime({
+    hostOverride: "127.0.0.1",
+    portOverride: 0,
+  });
+  await new Promise((resolve) => policyRuntime.server.listen(0, "127.0.0.1", resolve));
+  const policyAddr = policyRuntime.server.address();
+  const policyUrl = `http://127.0.0.1:${policyAddr.port}`;
+
+  const mcpRuntime = createMcpErpRuntime({
+    hostOverride: "127.0.0.1",
+    portOverride: 0,
+  });
+  await new Promise((resolve) => mcpRuntime.server.listen(0, "127.0.0.1", resolve));
+  const mcpAddr = mcpRuntime.server.address();
+  const mcpUrl = `http://127.0.0.1:${mcpAddr.port}`;
+
+  const dbClient = new Client(createPoolConfig(config.databaseAppUrl));
+  await dbClient.connect();
+
+  const cmoPrincipal = {
+    sub: "cmo_hq_03",
+    tenant_id: "tenant_health_01",
+    tier: 3,
+    branch_id: "dept_pharmacy",
+    authorized_branches: ["dept_pharmacy", "dept_ward_a"],
+  };
+  const nursePrincipal = {
+    sub: "nurse_ward_a_01",
+    tenant_id: "tenant_health_01",
+    tier: 1,
+    branch_id: "dept_ward_a",
+  };
+  const pharmPrincipal = {
+    sub: "pharmacist_lead_02",
+    tenant_id: "tenant_health_01",
+    tier: 2,
+    branch_id: "dept_pharmacy",
+  };
+
+  async function readWardSupply(unitId, supplyCode) {
+    await dbClient.query("BEGIN");
+    try {
+      await dbClient.query("SELECT set_config('app.tenant_id', 'tenant_health_01', true)");
+      await dbClient.query("SELECT set_config('app.tier', '3', true)");
+      await dbClient.query("SELECT set_config('app.branch_id', 'dept_pharmacy', true)");
+      await dbClient.query("SELECT set_config('app.authorized_branches', 'dept_pharmacy,dept_ward_a', true)");
+      const { rows } = await dbClient.query(
+        "SELECT quantity FROM health_ward_supplies WHERE tenant_id = 'tenant_health_01' AND unit_id = $1 AND supply_code = $2",
+        [unitId, supplyCode],
+      );
+      return rows[0] ? Number(rows[0].quantity) : null;
+    } finally {
+      await dbClient.query("ROLLBACK");
+    }
+  }
+
+  async function restoreHealthBaseline() {
+    const dbEnv = loadDbEnv();
+    if (dbEnv.DATABASE_ADMIN_URL) {
+      const adminClient = createPgClient(dbEnv.DATABASE_ADMIN_URL);
+      await adminClient.connect();
+      try {
+        await adminClient.query(
+          "DELETE FROM health_ward_supplies WHERE tenant_id = 'tenant_health_01' AND unit_id = 'dept_ward_a' AND supply_code = 'MED-MORPH-10MG'",
+        );
+        await adminClient.query(
+          "UPDATE health_ward_supplies SET quantity = 48, updated_at = now() WHERE tenant_id = 'tenant_health_01' AND unit_id = 'dept_pharmacy' AND supply_code = 'MED-MORPH-10MG'",
+        );
+        await adminClient.query(
+          "DELETE FROM idempotency_ledger WHERE tenant_id = 'tenant_health_01' AND idempotency_key LIKE $1",
+          [`%${runTag}%`],
+        );
+        await adminClient.query(
+          "DELETE FROM hitl_approvals WHERE tenant_id = 'tenant_health_01' AND idempotency_key LIKE $1",
+          [`%${runTag}%`],
+        );
+      } finally {
+        await adminClient.end();
+      }
+    } else {
+      await dbClient.query("BEGIN");
+      try {
+        await dbClient.query("SELECT set_config('app.tenant_id', 'tenant_health_01', true)");
+        await dbClient.query("SELECT set_config('app.tier', '3', true)");
+        await dbClient.query("SELECT set_config('app.branch_id', 'dept_pharmacy', true)");
+        await dbClient.query("SELECT set_config('app.authorized_branches', 'dept_pharmacy,dept_ward_a', true)");
+        await dbClient.query(
+          "UPDATE health_ward_supplies SET quantity = 48, updated_at = now() WHERE tenant_id = 'tenant_health_01' AND unit_id = 'dept_pharmacy' AND supply_code = 'MED-MORPH-10MG'",
+        );
+        await dbClient.query("COMMIT");
+      } catch {
+        await dbClient.query("ROLLBACK");
+      }
+    }
+    await postJson(`${policyUrl}/v1/shadow-mode`, {
+      principal: cmoPrincipal,
+      tenant_id: "tenant_health_01",
+      shadow_mode: true,
+    });
+  }
+
+  try {
+    // 1. Tier 1 Nurse lookup allowed (sees operational Ward A supplies only) & metrics denied 403
+    const nurseEval = await mintOboFromPolicyEngine(policyUrl, nursePrincipal, {
+      tool_name: "health.supplies.lookup",
+      risk_class: 0,
+      target_tenant_id: "tenant_health_01",
+      target_branch_id: "dept_ward_a",
+      shadow_mode: true,
+    });
+    assert.equal(nurseEval.status, 200);
+    const nurseLookup = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(nurseEval.json.token_claims, {
+        tool_name: "health.supplies.lookup",
+        risk_class: 0,
+        arguments: {},
+      }),
+      { Authorization: `Bearer ${nurseEval.json.obo_token}` },
+    );
+    assert.equal(nurseLookup.status, 200);
+    assert.equal(nurseLookup.json.data.count, 3);
+    assert.ok(nurseLookup.json.data.supplies.every((s) => s.required_tier === 1 && s.unit_id === "dept_ward_a"));
+
+    const nurseMetricsEval = await mintOboFromPolicyEngine(policyUrl, nursePrincipal, {
+      tool_name: "health.metrics.summary",
+      risk_class: 0,
+      target_tenant_id: "tenant_health_01",
+      target_branch_id: "dept_ward_a",
+      shadow_mode: true,
+    });
+    assert.equal(nurseMetricsEval.status, 403);
+    assert.equal(nurseMetricsEval.json.decision.reason_code, "DENY_TIER_INSUFFICIENT");
+
+    // 2. Cross-sector denial at BOTH Policy Engine & MCP-ERP
+    const crossSectorPolicy = await mintOboFromPolicyEngine(policyUrl, pharmPrincipal, {
+      tool_name: "erp.inventory.lookup",
+      risk_class: 0,
+      target_tenant_id: "tenant_health_01",
+      target_branch_id: "dept_pharmacy",
+      shadow_mode: true,
+    });
+    assert.equal(crossSectorPolicy.status, 403);
+    assert.equal(crossSectorPolicy.json.decision.reason_code, "DENY_SECTOR_MISMATCH");
+
+    // Valid healthcare token calling retail tool directly on MCP-ERP -> 403 DENY_TOOL_NOT_ALLOWED / DENY_SECTOR_MISMATCH
+    const nurseRetailBypass = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(nurseEval.json.token_claims, {
+        tool_name: "erp.inventory.lookup",
+        risk_class: 0,
+        arguments: {},
+      }),
+      { Authorization: `Bearer ${nurseEval.json.obo_token}` },
+    );
+    assert.equal(nurseRetailBypass.status, 403);
+
+    // 3. Tier 2 Pharmacy Lead metrics summary + SAVEPOINT Shadow adjust + Live adjust + Class 1 rollback
+    const metricsEval = await mintOboFromPolicyEngine(policyUrl, pharmPrincipal, {
+      tool_name: "health.metrics.summary",
+      risk_class: 0,
+      target_tenant_id: "tenant_health_01",
+      target_branch_id: "dept_pharmacy",
+      shadow_mode: true,
+    });
+    assert.equal(metricsEval.status, 200);
+    const metricsRes = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(metricsEval.json.token_claims, {
+        tool_name: "health.metrics.summary",
+        risk_class: 0,
+        arguments: {},
+      }),
+      { Authorization: `Bearer ${metricsEval.json.obo_token}` },
+    );
+    assert.equal(metricsRes.status, 200);
+    assert.equal(metricsRes.json.data.days_count, 1);
+
+    const morphBefore = await readWardSupply("dept_pharmacy", "MED-MORPH-10MG");
+    const shadowAdjEval = await mintOboFromPolicyEngine(policyUrl, pharmPrincipal, {
+      tool_name: "health.supplies.adjust_stock",
+      risk_class: 1,
+      target_tenant_id: "tenant_health_01",
+      target_branch_id: "dept_pharmacy",
+      shadow_mode: true,
+    });
+    const shadowAdj = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(shadowAdjEval.json.token_claims, {
+        tool_name: "health.supplies.adjust_stock",
+        risk_class: 1,
+        idempotency_key: `health-sh-${runTag}`,
+        arguments: { supply_code: "MED-MORPH-10MG", delta: -2, reason: "Shadow dry run" },
+      }),
+      { Authorization: `Bearer ${shadowAdjEval.json.obo_token}` },
+    );
+    assert.equal(shadowAdj.status, 200);
+    assert.equal(shadowAdj.json.status, "SHADOW_PREVIEW");
+    assert.equal(shadowAdj.json.data.after.quantity, morphBefore - 2);
+    assert.equal(await readWardSupply("dept_pharmacy", "MED-MORPH-10MG"), morphBefore);
+
+    // Toggle Shadow OFF for tenant_health_01 as CMO Tier 3 -> Live Adjust -> /v1/tools/rollback
+    const shadowOff = await postJson(`${policyUrl}/v1/shadow-mode`, {
+      principal: cmoPrincipal,
+      tenant_id: "tenant_health_01",
+      shadow_mode: false,
+    });
+    assert.equal(shadowOff.status, 200);
+
+    const liveAdjEval = await mintOboFromPolicyEngine(policyUrl, pharmPrincipal, {
+      tool_name: "health.supplies.adjust_stock",
+      risk_class: 1,
+      target_tenant_id: "tenant_health_01",
+      target_branch_id: "dept_pharmacy",
+      shadow_mode: false,
+    });
+    const liveKey = `health-adj-${runTag}`;
+    const liveAdj = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(liveAdjEval.json.token_claims, {
+        tool_name: "health.supplies.adjust_stock",
+        risk_class: 1,
+        shadow_mode: false,
+        idempotency_key: liveKey,
+        arguments: { supply_code: "MED-MORPH-10MG", delta: -2, reason: "Emergency OR dispense" },
+      }),
+      { Authorization: `Bearer ${liveAdjEval.json.obo_token}` },
+    );
+    assert.equal(liveAdj.status, 200);
+    assert.equal(liveAdj.json.status, "EXECUTED");
+    assert.equal(await readWardSupply("dept_pharmacy", "MED-MORPH-10MG"), morphBefore - 2);
+
+    const rbRes = await postJson(
+      `${mcpUrl}/v1/tools/rollback`,
+      {
+        branch_id: "dept_pharmacy",
+        tool_name: "health.supplies.adjust_stock",
+        idempotency_key: `health-rb-${runTag}`,
+        target_idempotency_key: liveKey,
+        reason: "Compensate test dispense",
+        shadow_mode: false,
+      },
+      { Authorization: `Bearer ${liveAdjEval.json.obo_token}` },
+    );
+    assert.equal(rbRes.status, 200);
+    assert.equal(rbRes.json.data.rolled_back, true);
+    assert.equal(await readWardSupply("dept_pharmacy", "MED-MORPH-10MG"), morphBefore);
+
+    // 4. Class 2 Controlled Formulary Transfer: T2 Stage PENDING_HITL -> T3 CMO SoD Approve & Execute
+    const xferArgs = {
+      supply_code: "MED-MORPH-10MG",
+      from_unit_id: "dept_pharmacy",
+      to_unit_id: "dept_ward_a",
+      quantity: 3,
+      reason: "Acute Ward A Schedule II replenishment",
+    };
+    const stageEval = await mintOboFromPolicyEngine(policyUrl, pharmPrincipal, {
+      tool_name: "health.formulary.transfer",
+      risk_class: 2,
+      target_tenant_id: "tenant_health_01",
+      target_branch_id: "dept_ward_a",
+      shadow_mode: false,
+    });
+    assert.equal(stageEval.status, 200);
+    assert.equal(stageEval.json.token_claims.max_risk_class, 1);
+
+    const stagedXfer = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(stageEval.json.token_claims, {
+        tool_name: "health.formulary.transfer",
+        risk_class: 2,
+        branch_id: "dept_pharmacy",
+        shadow_mode: false,
+        idempotency_key: `health-xfer-${runTag}`,
+        arguments: xferArgs,
+      }),
+      { Authorization: `Bearer ${stageEval.json.obo_token}` },
+    );
+    assert.equal(stagedXfer.status, 202, JSON.stringify(stagedXfer.json));
+    assert.equal(stagedXfer.json.status, "PENDING_HITL");
+
+    const hitlVerify = await verifyHitlFromPolicyEngine(policyUrl, cmoPrincipal, {
+      approval_id: stagedXfer.json.hitl_approval_id,
+      tenant_id: "tenant_health_01",
+      branch_id: "dept_pharmacy",
+      target_branch_id: "dept_ward_a",
+      tool_name: "health.formulary.transfer",
+      risk_class: 2,
+      status: "PENDING_HITL",
+      requested_by_sub: "pharmacist_lead_02",
+      requested_by_tier: 2,
+      expires_at: stagedXfer.json.data.expires_at,
+    });
+    assert.equal(hitlVerify.status, 200);
+    assert.equal(hitlVerify.json.approver_verified, true);
+    assert.equal(hitlVerify.json.token_claims.max_risk_class, 2);
+
+    const execXfer = await postJson(
+      `${mcpUrl}/v1/tools/invoke`,
+      buildInvocation(hitlVerify.json.token_claims, {
+        tool_name: "health.formulary.transfer",
+        risk_class: 2,
+        branch_id: "dept_pharmacy",
+        shadow_mode: false,
+        idempotency_key: `health-xfer-exec-${runTag}`,
+        hitl_approval_id: stagedXfer.json.hitl_approval_id,
+        arguments: xferArgs,
+      }),
+      { Authorization: `Bearer ${hitlVerify.json.obo_token}` },
+    );
+    assert.equal(execXfer.status, 200);
+    assert.equal(execXfer.json.status, "EXECUTED");
+    assert.equal(await readWardSupply("dept_pharmacy", "MED-MORPH-10MG"), morphBefore - 3);
+    assert.equal(await readWardSupply("dept_ward_a", "MED-MORPH-10MG"), 3);
+
+    // 5. Tier 3 Audit Logs inspectable across healthcare tenant with full integrity verified
+    const cmoAuditEval = await mintOboFromPolicyEngine(policyUrl, cmoPrincipal, {
+      tool_name: "erp.docs.search",
+      risk_class: 0,
+      target_tenant_id: "tenant_health_01",
+      target_branch_id: "dept_pharmacy",
+      shadow_mode: true,
+    });
+    assert.equal(cmoAuditEval.status, 200);
+    const auditLogsRes = await fetch(`${mcpUrl}/v1/audit/logs?limit=10`, {
+      headers: { Authorization: `Bearer ${cmoAuditEval.json.obo_token}` },
+    });
+    assert.equal(auditLogsRes.status, 200);
+    const auditLogsJson = await auditLogsRes.json();
+    assert.equal(auditLogsJson.chain_integrity.status, "VALID");
+    assert.ok(auditLogsJson.logs.every((row) => row.tenant_id === "tenant_health_01"));
+  } finally {
+    await restoreHealthBaseline();
     await dbClient.end();
     await mcpRuntime.close();
     await policyRuntime.close();

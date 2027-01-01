@@ -6,16 +6,23 @@ import {
   getIdempotencyEntryForUpdate,
   getInventoryForUpdate,
   getInventoryReadOnly,
+  getWardSupplyForUpdate,
+  getWardSupplyReadOnly,
   insertErpDocumentChunks,
   updateInventoryQuantity,
   updateInventoryUnitPrice,
+  updateWardSupplyQuantity,
   upsertTransferredInventory,
+  upsertTransferredWardSupply,
 } from "../store/erp-repository.js";
 import type { RlsPostgresStore } from "../store/rls-db.js";
 import type {
   AdjustStockArgs,
   DocsIngestRollbackArgs,
   DocsIngestUploadArgs,
+  HealthFormularyTransferArgs,
+  HealthSupplyAdjustRollbackArgs,
+  HealthSupplyAdjustUploadArgs,
   PricingOverrideArgs,
   RollbackAdjustmentArgs,
   TransferInterbranchArgs,
@@ -23,14 +30,17 @@ import type {
 
 export interface ShadowDiffResult {
   readonly simulated: true;
-  readonly table: "erp_inventory" | "erp_documents";
+  readonly table: "erp_inventory" | "erp_documents" | "health_ward_supplies";
   readonly operation:
     | "adjust_stock"
     | "rollback_adjustment"
     | "docs_ingest"
     | "docs_ingest_rollback"
     | "pricing_override"
-    | "transfer_interbranch";
+    | "transfer_interbranch"
+    | "health_supply_adjust"
+    | "health_supply_rollback"
+    | "health_formulary_transfer";
   readonly before: Record<string, unknown>;
   readonly after: Record<string, unknown>;
   readonly delta: Record<string, unknown>;
@@ -606,6 +616,302 @@ export async function simulateDocsRollbackShadow(
       },
       delta: {
         chunk_count: -docCodes.length,
+      },
+    };
+  });
+}
+
+// ============================================================================
+// Healthcare Sector SAVEPOINT Shadow Simulators (Zero Live Table Mutation)
+// ============================================================================
+
+export async function simulateHealthSupplyAdjustShadow(
+  store: RlsPostgresStore,
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly args: HealthSupplyAdjustUploadArgs;
+  },
+): Promise<ShadowDiffResult> {
+  return store.withSavepoint(client, "sp_shadow_health_supply_adjust", async () => {
+    const current = await getWardSupplyForUpdate(client, {
+      tenantId: params.tenantId,
+      unitId: params.branchId,
+      supplyCode: params.args.supply_code,
+    });
+    if (!current) {
+      throw new RiskGateError({
+        statusCode: 404,
+        errorCode: "SUPPLY_NOT_FOUND",
+        message: `Supply '${params.args.supply_code}' not found in unit '${params.branchId}'.`,
+        auditEventType: "TOOL_EXECUTION",
+        auditVerdict: "ERROR",
+        toolName: "health.supplies.adjust_stock",
+        riskClass: 1,
+      });
+    }
+
+    const nextQuantity = current.quantity + params.args.delta;
+    if (nextQuantity < 0) {
+      throw new RiskGateError({
+        statusCode: 422,
+        errorCode: "NEGATIVE_STOCK_FORBIDDEN",
+        message: `Adjustment delta ${params.args.delta} would result in negative quantity (${nextQuantity}) for '${params.args.supply_code}'.`,
+        auditEventType: "TOOL_EXECUTION",
+        auditVerdict: "DENY",
+        toolName: "health.supplies.adjust_stock",
+        riskClass: 1,
+      });
+    }
+
+    const updated = await updateWardSupplyQuantity(client, {
+      tenantId: params.tenantId,
+      unitId: params.branchId,
+      supplyCode: params.args.supply_code,
+      nextQuantity,
+    });
+
+    return {
+      simulated: true,
+      table: "health_ward_supplies",
+      operation: "health_supply_adjust",
+      before: {
+        unit_id: current.unit_id,
+        supply_code: current.supply_code,
+        quantity: current.quantity,
+        controlled_substance: current.controlled_substance,
+      },
+      after: {
+        unit_id: updated.unit_id,
+        supply_code: updated.supply_code,
+        quantity: updated.quantity,
+        controlled_substance: updated.controlled_substance,
+      },
+      delta: {
+        quantity: updated.quantity - current.quantity,
+      },
+    };
+  });
+}
+
+export async function simulateHealthSupplyRollbackShadow(
+  store: RlsPostgresStore,
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly args: HealthSupplyAdjustRollbackArgs;
+  },
+): Promise<ShadowDiffResult> {
+  return store.withSavepoint(client, "sp_shadow_health_supply_rollback", async () => {
+    const targetLedger = await getIdempotencyEntryForUpdate(client, {
+      tenantId: params.tenantId,
+      toolName: "health.supplies.adjust_stock",
+      idempotencyKey: params.args.target_idempotency_key,
+    });
+    if (!targetLedger) {
+      throw new RiskGateError({
+        statusCode: 404,
+        errorCode: "ROLLBACK_TARGET_NOT_FOUND",
+        message: `No health.supplies.adjust_stock entry found for idempotency_key '${params.args.target_idempotency_key}'.`,
+        auditEventType: "CLASS1_ROLLBACK",
+        auditVerdict: "ERROR",
+        toolName: "health.supplies.adjust_stock",
+        riskClass: 1,
+      });
+    }
+    if (targetLedger.status !== "APPLIED") {
+      throw new RiskGateError({
+        statusCode: 409,
+        errorCode: "ALREADY_ROLLED_BACK",
+        message: `Target supply adjustment '${params.args.target_idempotency_key}' has status '${targetLedger.status}'.`,
+        auditEventType: "CLASS1_ROLLBACK",
+        auditVerdict: "DENY",
+        toolName: "health.supplies.adjust_stock",
+        riskClass: 1,
+      });
+    }
+    if (targetLedger.branch_id !== params.branchId) {
+      throw new RiskGateError({
+        statusCode: 403,
+        errorCode: "DENY_CROSS_BRANCH",
+        message: "Target supply adjustment belongs to a different clinical unit.",
+        auditEventType: "SECURITY_VIOLATION",
+        auditVerdict: "DENY",
+        toolName: "health.supplies.adjust_stock",
+        riskClass: 1,
+      });
+    }
+
+    const preCode = String(targetLedger.pre_image?.supply_code ?? "");
+    const preQty = Number(targetLedger.pre_image?.quantity);
+    const postQty = Number(targetLedger.post_image?.quantity);
+    if (!preCode || !Number.isInteger(preQty) || !Number.isInteger(postQty)) {
+      throw new RiskGateError({
+        statusCode: 409,
+        errorCode: "CORRUPT_LEDGER_IMAGE",
+        message: "Target idempotency_ledger row lacks valid supply pre_image/post_image.",
+        auditEventType: "CLASS1_ROLLBACK",
+        auditVerdict: "ERROR",
+        toolName: "health.supplies.adjust_stock",
+        riskClass: 1,
+      });
+    }
+
+    const current = await getWardSupplyForUpdate(client, {
+      tenantId: params.tenantId,
+      unitId: params.branchId,
+      supplyCode: preCode,
+    });
+    if (!current) {
+      throw new RiskGateError({
+        statusCode: 404,
+        errorCode: "SUPPLY_NOT_FOUND",
+        message: `Supply '${preCode}' not found in unit '${params.branchId}'.`,
+        auditEventType: "CLASS1_ROLLBACK",
+        auditVerdict: "ERROR",
+        toolName: "health.supplies.adjust_stock",
+        riskClass: 1,
+      });
+    }
+    if (current.quantity !== postQty) {
+      throw new RiskGateError({
+        statusCode: 409,
+        errorCode: "ROLLBACK_STOCK_DRIFT",
+        message: `Live supply quantity (${current.quantity}) drifted from recorded post_image (${postQty}) for '${preCode}'.`,
+        auditEventType: "CLASS1_ROLLBACK",
+        auditVerdict: "DENY",
+        toolName: "health.supplies.adjust_stock",
+        riskClass: 1,
+      });
+    }
+
+    const restored = await updateWardSupplyQuantity(client, {
+      tenantId: params.tenantId,
+      unitId: params.branchId,
+      supplyCode: preCode,
+      nextQuantity: preQty,
+    });
+
+    return {
+      simulated: true,
+      table: "health_ward_supplies",
+      operation: "health_supply_rollback",
+      before: {
+        unit_id: current.unit_id,
+        supply_code: current.supply_code,
+        quantity: current.quantity,
+      },
+      after: {
+        unit_id: restored.unit_id,
+        supply_code: restored.supply_code,
+        quantity: restored.quantity,
+      },
+      delta: {
+        quantity: restored.quantity - current.quantity,
+      },
+    };
+  });
+}
+
+export async function simulateHealthFormularyTransferShadow(
+  store: RlsPostgresStore,
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly actorTier: 2 | 3;
+    readonly args: HealthFormularyTransferArgs;
+  },
+): Promise<ShadowDiffResult> {
+  return store.withSavepoint(client, "sp_shadow_health_formulary_transfer", async () => {
+    const sourceBefore = await getWardSupplyForUpdate(client, {
+      tenantId: params.tenantId,
+      unitId: params.args.from_unit_id,
+      supplyCode: params.args.supply_code,
+    });
+    if (!sourceBefore) {
+      throw new RiskGateError({
+        statusCode: 404,
+        errorCode: "SUPPLY_NOT_FOUND",
+        message: `Source supply '${params.args.supply_code}' not found in unit '${params.args.from_unit_id}'.`,
+        auditEventType: "TOOL_EXECUTION",
+        auditVerdict: "ERROR",
+        toolName: "health.formulary.transfer",
+        riskClass: 2,
+      });
+    }
+    if (sourceBefore.quantity < params.args.quantity) {
+      throw new RiskGateError({
+        statusCode: 422,
+        errorCode: "INSUFFICIENT_STOCK",
+        message: `Insufficient formulary stock in '${params.args.from_unit_id}' for '${params.args.supply_code}': have ${sourceBefore.quantity}, requested ${params.args.quantity}.`,
+        auditEventType: "TOOL_EXECUTION",
+        auditVerdict: "DENY",
+        toolName: "health.formulary.transfer",
+        riskClass: 2,
+      });
+    }
+
+    const sourceAfter = await updateWardSupplyQuantity(client, {
+      tenantId: params.tenantId,
+      unitId: params.args.from_unit_id,
+      supplyCode: params.args.supply_code,
+      nextQuantity: sourceBefore.quantity - params.args.quantity,
+    });
+
+    const destBefore = await getWardSupplyReadOnly(client, {
+      tenantId: params.tenantId,
+      unitId: params.args.to_unit_id,
+      supplyCode: params.args.supply_code,
+    });
+
+    let destAfterQty: number | null = null;
+    let rlsRedacted = true;
+    if (params.actorTier === 3) {
+      const destUpdated = await upsertTransferredWardSupply(client, {
+        tenantId: params.tenantId,
+        targetUnitId: params.args.to_unit_id,
+        sourceTemplate: sourceBefore,
+        addedQuantity: params.args.quantity,
+      });
+      destAfterQty = destUpdated.quantity;
+      rlsRedacted = false;
+    }
+
+    return {
+      simulated: true,
+      table: "health_ward_supplies",
+      operation: "health_formulary_transfer",
+      before: {
+        supply_code: params.args.supply_code,
+        controlled_substance: sourceBefore.controlled_substance,
+        from_unit: {
+          unit_id: sourceBefore.unit_id,
+          quantity: sourceBefore.quantity,
+        },
+        to_unit: {
+          unit_id: params.args.to_unit_id,
+          quantity: destBefore ? destBefore.quantity : null,
+          rls_redacted: rlsRedacted,
+        },
+      },
+      after: {
+        supply_code: params.args.supply_code,
+        controlled_substance: sourceBefore.controlled_substance,
+        from_unit: {
+          unit_id: sourceAfter.unit_id,
+          quantity: sourceAfter.quantity,
+        },
+        to_unit: {
+          unit_id: params.args.to_unit_id,
+          quantity: destAfterQty,
+          rls_redacted: rlsRedacted,
+        },
+      },
+      delta: {
+        from_unit_quantity: -params.args.quantity,
+        to_unit_quantity: params.args.quantity,
       },
     };
   });

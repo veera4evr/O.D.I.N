@@ -113,6 +113,7 @@ export function AuditInspectorPanel({
             <option value="CLASS1_ROLLBACK">CLASS1_ROLLBACK</option>
             <option value="HITL_SUBMITTED">HITL_SUBMITTED</option>
             <option value="HITL_DECISION">HITL_DECISION</option>
+            <option value="AUTH_EVENT">AUTH_EVENT</option>
             <option value="SECURITY_VIOLATION">SECURITY_VIOLATION</option>
             <option value="RETRIEVAL_QUERY">RETRIEVAL_QUERY</option>
           </select>

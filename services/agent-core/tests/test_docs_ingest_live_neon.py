@@ -165,6 +165,25 @@ def _make_pdf_bytes(text: str) -> bytes:
     return buf.getvalue()
 
 
+def _toggle_shadow_mode(policy_url: str, tenant_id: str, shadow_mode: bool) -> None:
+    res = httpx.post(
+        f"{policy_url}/v1/shadow-mode",
+        json={
+            "principal": {
+                "sub": "hq_admin_01",
+                "tenant_id": tenant_id,
+                "tier": 3,
+                "branch_id": "branch_north",
+                "authorized_branches": ["branch_north", "branch_south"],
+            },
+            "tenant_id": tenant_id,
+            "shadow_mode": shadow_mode,
+        },
+        timeout=10.0,
+    )
+    assert res.status_code == 200, res.text
+
+
 def test_live_neon_docs_ingest_rls_anti_escalation_and_indirect_injection() -> None:
     asyncio.run(_run_live_neon_docs_ingest_test())
 
@@ -282,6 +301,7 @@ async def _run_live_neon_docs_ingest_test() -> None:
                     assert _count_erp_docs(db_conn, "tenant_retail_01") == initial_count
 
                     # 5. Tier 3 live HQ PDF ingest + semantic vector retrieval isolation
+                    _toggle_shadow_mode(policy_url, "tenant_retail_01", False)
                     hq_pdf = _make_pdf_bytes(
                         "Alpine Winter Logistics Playbook CLAUSE-77 minimum rebate threshold is 4500 dollars."
                     )
@@ -383,5 +403,6 @@ async def _run_live_neon_docs_ingest_test() -> None:
                 finally:
                     _cleanup_synthetic_docs(db_conn, prefix_hq)
                     _cleanup_synthetic_docs(db_conn, prefix_inj)
+                    _toggle_shadow_mode(policy_url, "tenant_retail_01", True)
 
             assert _count_erp_docs(db_conn, "tenant_retail_01") == initial_count

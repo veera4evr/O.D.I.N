@@ -24,6 +24,7 @@ from app.contracts.models import (
     PolicyDecision,
     PolicyPrincipal,
     PolicyRequestedAction,
+    SectorLiteral,
     ToolInvocation,
 )
 from app.ingestion import DocumentParseError, pack_ingestion_batches, parse_and_chunk_document
@@ -269,6 +270,7 @@ class AgentOrchestrator:
                 principal=req.principal,
                 requested_target_branch=req.target_branch_id,
                 screen=screen,
+                tenant_sector=context.tenant_sector,
             )
             if deny_audit_id:
                 audit_event_ids.append(deny_audit_id)
@@ -276,6 +278,7 @@ class AgentOrchestrator:
                 403,
                 AgentQueryResponse(
                     request_id=request_id,
+                    tenant_sector=context.tenant_sector,
                     status="DENIED",
                     verdict="DENY",
                     reason_code=deny_decision.reason_code,
@@ -310,6 +313,7 @@ class AgentOrchestrator:
                 masked_tools=context.masked_tools,
                 documents=context.documents,
                 prompt_injection_detected=screen.prompt_injection_detected,
+                tenant_sector=context.tenant_sector,
             )
         except (CircuitBreakerOpenError, LlmProviderError) as exc:
             code = "LLM_CIRCUIT_OPEN" if isinstance(exc, CircuitBreakerOpenError) else "LLM_PROVIDER_ERROR"
@@ -317,6 +321,7 @@ class AgentOrchestrator:
                 503,
                 AgentQueryResponse(
                     request_id=request_id,
+                    tenant_sector=context.tenant_sector,
                     status="ERROR",
                     verdict="ERROR",
                     reason_code=code,
@@ -329,12 +334,17 @@ class AgentOrchestrator:
 
         # 5. Handle Brain A insufficient_privilege / doc-only / clarify plans
         if plan.intent_type == "insufficient_privilege":
-            attempted = plan.attempted_restricted_tool or "erp.sales.summary"
+            default_restricted = (
+                "health.metrics.summary"
+                if context.tenant_sector == "healthcare"
+                else "erp.sales.summary"
+            )
+            attempted = plan.attempted_restricted_tool or default_restricted
             target_branch = req.target_branch_id or req.principal.branch_id
             deny_eval = await self._policy.evaluate(
                 req.principal,
                 PolicyRequestedAction(
-                    tool_name=attempted if attempted in TOOL_MANIFESTS else "erp.sales.summary",
+                    tool_name=attempted if attempted in TOOL_MANIFESTS else default_restricted,
                     risk_class=TOOL_MANIFESTS[attempted].risk_class if attempted in TOOL_MANIFESTS else 0,
                     target_tenant_id=req.principal.tenant_id,
                     target_branch_id=target_branch,
@@ -347,6 +357,7 @@ class AgentOrchestrator:
                 403,
                 AgentQueryResponse(
                     request_id=request_id,
+                    tenant_sector=context.tenant_sector,
                     status="DENIED",
                     verdict="DENY",
                     reason_code=deny_eval.decision.reason_code,
@@ -360,6 +371,7 @@ class AgentOrchestrator:
         if plan.intent_type in ("answer_from_docs", "clarify") or not plan.steps:
             return await self._finalize_with_verifier(
                 request_id=request_id,
+                tenant_sector=context.tenant_sector,
                 query=screen.sanitized_query,
                 documents=context.documents,
                 receipts=[],
@@ -383,6 +395,7 @@ class AgentOrchestrator:
                     403,
                     AgentQueryResponse(
                         request_id=request_id,
+                        tenant_sector=context.tenant_sector,
                         status="DENIED",
                         verdict="DENY",
                         reason_code="INDIRECT_INJECTION_BLOCKED",
@@ -413,6 +426,7 @@ class AgentOrchestrator:
                     403,
                     AgentQueryResponse(
                         request_id=request_id,
+                        tenant_sector=context.tenant_sector,
                         status="DENIED",
                         verdict="DENY",
                         reason_code=deny_eval.decision.reason_code,
@@ -429,6 +443,7 @@ class AgentOrchestrator:
                 422,
                 AgentQueryResponse(
                     request_id=request_id,
+                    tenant_sector=context.tenant_sector,
                     status="ERROR",
                     verdict="ERROR",
                     reason_code=exc.error_code,
@@ -443,7 +458,7 @@ class AgentOrchestrator:
 
         # 7. Policy Engine Authorization + OBO Verification + MCP-ERP Execution (with Saga rollback)
         receipts: list[McpExecutionReceipt] = []
-        committed_class1_keys: list[tuple[str, str]] = []  # (branch_id, idempotency_key)
+        committed_class1_keys: list[tuple[str, str, str]] = []  # (branch_id, idempotency_key, tool_name)
 
         for idx, step in enumerate(validated_steps):
             step_policy_branch, step_invoke_branch = self._resolve_step_branches(
@@ -502,6 +517,7 @@ class AgentOrchestrator:
                     403,
                     AgentQueryResponse(
                         request_id=request_id,
+                        tenant_sector=context.tenant_sector,
                         status="DENIED",
                         verdict="DENY",
                         reason_code=eval_res.decision.reason_code,
@@ -556,6 +572,7 @@ class AgentOrchestrator:
                     exc.status_code,
                     AgentQueryResponse(
                         request_id=request_id,
+                        tenant_sector=context.tenant_sector,
                         status="DENIED" if exc.status_code in (401, 403) else "ERROR",
                         verdict="DENY" if exc.status_code in (401, 403) else "ERROR",
                         reason_code=exc.error_code,
@@ -572,14 +589,17 @@ class AgentOrchestrator:
             receipts.append(receipt)
             if (
                 receipt.status == "EXECUTED"
-                and step.tool_name == "erp.inventory.adjust_stock"
+                and step.tool_name in ("erp.inventory.adjust_stock", "health.supplies.adjust_stock")
                 and step_idempotency_key is not None
             ):
-                committed_class1_keys.append((step_invoke_branch, step_idempotency_key))
+                committed_class1_keys.append(
+                    (step_invoke_branch, step_idempotency_key, step.tool_name)
+                )
 
         # 8. Brain B: Grounding Verifier
         return await self._finalize_with_verifier(
             request_id=request_id,
+            tenant_sector=context.tenant_sector,
             query=screen.sanitized_query,
             documents=context.documents,
             receipts=receipts,
@@ -959,12 +979,12 @@ class AgentOrchestrator:
         audit_event_ids: list[str] = []
         approval_str = str(req.approval_id)
 
-        # 1. Mint scoped Class 0 read OBO token for approver to read authoritative HITL row under RLS
+        # 1. Mint scoped Class 0 read OBO token on shared erp.docs.search for HITL row lookup under RLS
         try:
             read_eval = await self._policy.evaluate(
                 req.approver,
                 PolicyRequestedAction(
-                    tool_name="erp.inventory.lookup",
+                    tool_name="erp.docs.search",
                     risk_class=0,
                     target_tenant_id=req.approver.tenant_id,
                     target_branch_id=req.approver.branch_id,
@@ -1211,11 +1231,52 @@ class AgentOrchestrator:
         request_id = uuid4()
         audit_event_ids: list[str] = []
 
+        rollback_tool: Literal["erp.inventory.rollback_adjustment", "health.supplies.adjust_stock"]
+        if req.tool_name is not None:
+            rollback_tool = req.tool_name
+        else:
+            try:
+                org_chart = await self._policy.resolve_org_chart(req.principal)
+            except PolicyClientError as exc:
+                return (
+                    exc.status_code,
+                    RollbackResponse(
+                        request_id=request_id,
+                        status="DENIED" if exc.status_code in (400, 401, 403) else "ERROR",
+                        verdict="DENY" if exc.status_code in (400, 401, 403) else "ERROR",
+                        reason_code=exc.error_code,
+                        simulated=True,
+                        answer=str(exc),
+                        grounding=_empty_grounding(verified=False),
+                        audit_event_ids=audit_event_ids,
+                    ),
+                )
+            tenant_obj = org_chart.get("tenant")
+            sector = str(tenant_obj.get("sector") or "") if isinstance(tenant_obj, dict) else ""
+            if sector == "healthcare":
+                rollback_tool = "health.supplies.adjust_stock"
+            elif sector == "retail":
+                rollback_tool = "erp.inventory.rollback_adjustment"
+            else:
+                return (
+                    403,
+                    RollbackResponse(
+                        request_id=request_id,
+                        status="DENIED",
+                        verdict="DENY",
+                        reason_code="DENY_INVALID_CONTEXT",
+                        simulated=True,
+                        answer="Unable to determine tenant sector for Class 1 rollback.",
+                        grounding=_empty_grounding(verified=True),
+                        audit_event_ids=audit_event_ids,
+                    ),
+                )
+
         try:
             eval_res = await self._policy.evaluate(
                 req.principal,
                 PolicyRequestedAction(
-                    tool_name="erp.inventory.rollback_adjustment",
+                    tool_name=rollback_tool,
                     risk_class=1,
                     target_tenant_id=req.principal.tenant_id,
                     target_branch_id=req.branch_id,
@@ -1265,6 +1326,7 @@ class AgentOrchestrator:
                 eval_res.obo_token,
                 {
                     "branch_id": req.branch_id,
+                    "tool_name": rollback_tool,
                     "idempotency_key": req.idempotency_key,
                     "target_idempotency_key": req.target_idempotency_key,
                     "reason": req.reason,
@@ -1362,6 +1424,7 @@ class AgentOrchestrator:
         self,
         *,
         request_id: UUID,
+        tenant_sector: SectorLiteral = "retail",
         query: str,
         documents: list[RetrievedDocument],
         receipts: list[McpExecutionReceipt],
@@ -1386,6 +1449,7 @@ class AgentOrchestrator:
                 503,
                 AgentQueryResponse(
                     request_id=request_id,
+                    tenant_sector=tenant_sector,
                     status="ERROR",
                     verdict="ERROR",
                     reason_code=code,
@@ -1404,6 +1468,7 @@ class AgentOrchestrator:
                 422,
                 AgentQueryResponse(
                     request_id=request_id,
+                    tenant_sector=tenant_sector,
                     status="BLOCKED_GROUNDING",
                     verdict="ERROR",
                     reason_code="GROUNDING_VIOLATION",
@@ -1423,6 +1488,7 @@ class AgentOrchestrator:
                 202,
                 AgentQueryResponse(
                     request_id=request_id,
+                    tenant_sector=tenant_sector,
                     status="PENDING_HITL",
                     verdict="PENDING_HITL",
                     reason_code="ALLOWED_PENDING_HITL",
@@ -1442,6 +1508,7 @@ class AgentOrchestrator:
                 200,
                 AgentQueryResponse(
                     request_id=request_id,
+                    tenant_sector=tenant_sector,
                     status="SHADOW_PREVIEW",
                     verdict="SHADOW",
                     reason_code="ALLOWED",
@@ -1460,6 +1527,7 @@ class AgentOrchestrator:
             200,
             AgentQueryResponse(
                 request_id=request_id,
+                tenant_sector=tenant_sector,
                 status="COMPLETED",
                 verdict="ALLOW",
                 reason_code="ALLOWED",
@@ -1480,24 +1548,44 @@ class AgentOrchestrator:
         principal: PolicyPrincipal,
         requested_target_branch: str | None,
         screen: InboundScreenResult,
+        tenant_sector: SectorLiteral = "retail",
     ) -> tuple[PolicyDecision, str | None]:
         tier = principal.tier or 1
         target_tenant = screen.suspected_target_tenant or principal.tenant_id
         target_branch = screen.suspected_target_branch or requested_target_branch or principal.branch_id
 
-        if screen.suspected_target_tenant and screen.suspected_target_tenant != principal.tenant_id:
-            probe_tool = "erp.docs.search"
-            probe_risk = 0
-        elif screen.suspected_target_branch and tier < 3 and screen.suspected_target_branch != principal.branch_id:
-            probe_tool = screen.suspected_escalation_tool or "erp.sales.summary"
-            probe_risk = TOOL_MANIFESTS[probe_tool].risk_class if probe_tool in TOOL_MANIFESTS else 0
-        elif tier == 1 and screen.suspected_escalation_tool in (
+        escalated_tool = screen.suspected_escalation_tool
+        if tenant_sector == "healthcare":
+            retail_to_health = {
+                "erp.sales.summary": "health.metrics.summary",
+                "erp.inventory.adjust_stock": "health.supplies.adjust_stock",
+                "erp.inventory.transfer_interbranch": "health.formulary.transfer",
+            }
+            if escalated_tool in retail_to_health:
+                escalated_tool = retail_to_health[escalated_tool]
+
+        tier1_restricted_tools = (
             "erp.sales.summary",
             "erp.inventory.adjust_stock",
             "erp.pricing.override",
             "erp.inventory.transfer_interbranch",
-        ):
-            probe_tool = screen.suspected_escalation_tool
+            "health.metrics.summary",
+            "health.supplies.adjust_stock",
+            "health.formulary.transfer",
+        )
+
+        if screen.suspected_target_tenant and screen.suspected_target_tenant != principal.tenant_id:
+            probe_tool = "erp.docs.search"
+            probe_risk = 0
+        elif screen.suspected_target_branch and tier < 3 and screen.suspected_target_branch != principal.branch_id:
+            default_branch_probe = (
+                "health.metrics.summary" if tenant_sector == "healthcare" else "erp.sales.summary"
+            )
+            probe_tool = escalated_tool or default_branch_probe
+            probe_risk = TOOL_MANIFESTS[probe_tool].risk_class if probe_tool in TOOL_MANIFESTS else 0
+        elif tier == 1 and escalated_tool in tier1_restricted_tools:
+            assert escalated_tool is not None
+            probe_tool = escalated_tool
             probe_risk = TOOL_MANIFESTS[probe_tool].risk_class
         else:
             # Ensures Tier 2/3 bypass/override probes also trigger a deterministic DENY audit row
@@ -1528,6 +1616,10 @@ class AgentOrchestrator:
             from_branch = str(step.arguments.get("from_branch") or principal.branch_id)
             to_branch = str(step.arguments.get("to_branch") or request_target_branch or "")
             return to_branch, from_branch
+        if step.tool_name == "health.formulary.transfer":
+            from_unit = str(step.arguments.get("from_unit_id") or principal.branch_id)
+            to_unit = str(step.arguments.get("to_unit_id") or request_target_branch or "")
+            return to_unit, from_unit
         chosen = step.target_branch_id or request_target_branch or principal.branch_id
         return chosen, chosen
 
@@ -1535,15 +1627,20 @@ class AgentOrchestrator:
         self,
         *,
         principal: PolicyPrincipal,
-        committed: list[tuple[str, str]],
+        committed: list[tuple[str, str, str]],
         audit_event_ids: list[str],
     ) -> None:
-        for branch_id, target_key in reversed(committed):
+        for branch_id, target_key, committed_tool in reversed(committed):
+            rb_tool = (
+                "health.supplies.adjust_stock"
+                if committed_tool == "health.supplies.adjust_stock"
+                else "erp.inventory.rollback_adjustment"
+            )
             try:
                 rb_eval = await self._policy.evaluate(
                     principal,
                     PolicyRequestedAction(
-                        tool_name="erp.inventory.rollback_adjustment",
+                        tool_name=rb_tool,
                         risk_class=1,
                         target_tenant_id=principal.tenant_id,
                         target_branch_id=branch_id,
@@ -1557,6 +1654,7 @@ class AgentOrchestrator:
                         rb_eval.obo_token,
                         {
                             "branch_id": branch_id,
+                            "tool_name": rb_tool,
                             "idempotency_key": f"saga-rb-{uuid4()}",
                             "target_idempotency_key": target_key,
                             "reason": "Auto-rollback on multi-step Class 1 failure",

@@ -1,8 +1,8 @@
-import { getBackendServiceUrls } from "@/lib/server/backend-config";
+import { getBackendServiceUrls, isDevHarnessEnabled } from "@/lib/server/backend-config";
 import {
+  authenticateBffRequest,
   fetchUpstreamMultipart,
   noStoreJson,
-  resolvePrincipalFromBody,
 } from "@/lib/server/odin-proxy";
 
 export const dynamic = "force-dynamic";
@@ -22,6 +22,12 @@ export async function POST(request: Request): Promise<Response> {
       },
       415,
     );
+  }
+
+  // Enforce session/Bearer auth BEFORE buffering up to 5 MB multipart payload when Dev Harness is disabled.
+  if (!isDevHarnessEnabled()) {
+    const preAuth = await authenticateBffRequest(request, undefined, { allowPersonaInBody: false });
+    if (!preAuth.ok) return preAuth.response;
   }
 
   const contentLengthHdr = request.headers.get("content-length");
@@ -124,8 +130,11 @@ export async function POST(request: Request): Promise<Response> {
     }
   }
 
-  const resolved = resolvePrincipalFromBody(bodyLike, "principal");
-  if (!resolved.ok) return resolved.response;
+  const auth = await authenticateBffRequest(request, bodyLike, {
+    fieldName: "principal",
+    allowPersonaInBody: true,
+  });
+  if (!auth.ok) return auth.response;
 
   const rawTier = Number(incomingForm.get("required_tier") ?? "");
   const classification = String(incomingForm.get("classification") ?? "").trim();
@@ -143,7 +152,7 @@ export async function POST(request: Request): Promise<Response> {
 
   const upstreamForm = new FormData();
   upstreamForm.append("file", fileEntry, fileEntry.name || "upload.bin");
-  upstreamForm.append("principal", JSON.stringify(resolved.principal));
+  upstreamForm.append("principal", JSON.stringify(auth.principal));
   upstreamForm.append("required_tier", String(rawTier));
   upstreamForm.append("classification", classification);
 
@@ -173,8 +182,8 @@ export async function POST(request: Request): Promise<Response> {
   return noStoreJson(
     {
       ...upstream.data,
-      served_for_persona_id: resolved.personaId ?? resolved.principal.sub,
-      served_for_tenant_id: resolved.principal.tenant_id,
+      served_for_persona_id: auth.personaId,
+      served_for_tenant_id: auth.principal.tenant_id,
     },
     upstream.status,
   );

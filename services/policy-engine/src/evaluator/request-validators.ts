@@ -4,8 +4,10 @@ import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
 import addFormatsPlugin from "ajv-formats";
 import { SCHEMAS_DIR, type ValidationResult } from "@odin/contracts";
 import type {
+  AuthLoginRequest,
   EvaluateRequest,
   HitlVerifyApproverRequest,
+  OrgChartResolveRequest,
   ShadowModeToggleRequest,
 } from "./types.js";
 
@@ -112,9 +114,32 @@ const shadowModeToggleSchema = {
   },
 } as const;
 
+const authLoginSchema = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  type: "object",
+  additionalProperties: false,
+  required: ["identifier", "password"],
+  properties: {
+    identifier: { type: "string", minLength: 1, maxLength: 254 },
+    password: { type: "string", minLength: 1, maxLength: 256 },
+  },
+} as const;
+
+const orgChartResolveSchema = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  type: "object",
+  additionalProperties: false,
+  required: ["principal"],
+  properties: {
+    principal: principalSchema,
+  },
+} as const;
+
 const validateEvaluateFn = ajv.compile(evaluateRequestSchema);
 const validateHitlVerifyFn = ajv.compile(hitlVerifyApproverSchema);
 const validateShadowModeFn = ajv.compile(shadowModeToggleSchema);
+const validateAuthLoginFn = ajv.compile(authLoginSchema);
+const validateOrgChartResolveFn = ajv.compile(orgChartResolveSchema);
 const validateCommonTenantBranch = ajv.compile({
   $schema: "https://json-schema.org/draft/2020-12/schema",
   $ref: "https://odin.local/schemas/common.schema.json#/$defs/tenant_id",
@@ -157,6 +182,16 @@ export function validateShadowModeToggleInput(
   input: unknown,
 ): ValidationResult<ShadowModeToggleRequest> {
   return runValidator<ShadowModeToggleRequest>(validateShadowModeFn, input);
+}
+
+export function validateAuthLoginInput(input: unknown): ValidationResult<AuthLoginRequest> {
+  return runValidator<AuthLoginRequest>(validateAuthLoginFn, input);
+}
+
+export function validateOrgChartResolveInput(
+  input: unknown,
+): ValidationResult<OrgChartResolveRequest> {
+  return runValidator<OrgChartResolveRequest>(validateOrgChartResolveFn, input);
 }
 
 export function isValidTenantOrBranchFormat(value: unknown): value is string {

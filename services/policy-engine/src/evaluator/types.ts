@@ -5,6 +5,7 @@ import type {
   PolicyPrincipal,
   PolicyRequestedAction,
   RiskClass,
+  Sector,
   Tier,
 } from "@odin/contracts";
 
@@ -37,10 +38,70 @@ export interface ShadowModeToggleRequest {
   shadow_mode: boolean;
 }
 
+export interface OrgUnitRecord {
+  readonly tenant_id: string;
+  readonly unit_id: string;
+  readonly display_name: string;
+  readonly parent_unit_id: string | null;
+  readonly is_active: boolean;
+}
+
+export interface OrgPrincipalRecord {
+  readonly principal_sub: string;
+  readonly tenant_id: string;
+  readonly email: string;
+  readonly display_name: string;
+  readonly role_title: string;
+  readonly tier: Tier;
+  readonly primary_unit_id: string;
+  readonly authorized_units: readonly string[];
+  readonly is_active: boolean;
+}
+
+export interface IdpPrincipalAuthRecord extends OrgPrincipalRecord {
+  readonly password_hash: string;
+  readonly sector: Sector;
+  readonly tenant_display_name: string;
+  readonly shadow_mode_default: boolean;
+  readonly shadow_mode_active: boolean;
+}
+
 export interface TenantPolicyState {
   readonly tenant_id: string;
+  readonly display_name?: string;
+  readonly sector: Sector;
   readonly branches: readonly string[];
+  readonly units?: readonly OrgUnitRecord[];
+  readonly principals?: ReadonlyMap<string, OrgPrincipalRecord>;
+  readonly foreign_branches?: ReadonlySet<string>;
+  readonly shadow_mode_default?: boolean;
   shadow_mode: boolean;
+  readonly is_active?: boolean;
+}
+
+export interface AuthLoginRequest {
+  readonly identifier: string;
+  readonly password: string;
+}
+
+export interface OrgChartResolveRequest {
+  readonly principal: PolicyPrincipal;
+}
+
+export interface OrgChartResolution {
+  readonly tenant: {
+    readonly tenant_id: string;
+    readonly display_name: string;
+    readonly sector: Sector;
+    readonly shadow_mode_default: boolean;
+    readonly shadow_mode_active: boolean;
+  };
+  readonly units: readonly OrgUnitRecord[];
+  readonly principal: PolicyPrincipal & {
+    readonly sector: Sector;
+    readonly display_name?: string;
+    readonly role_title?: string;
+  };
 }
 
 export interface PublicKeyJwkMetadata {

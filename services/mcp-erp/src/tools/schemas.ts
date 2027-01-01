@@ -178,6 +178,66 @@ export const TOOL_ARGUMENT_SCHEMAS: Readonly<Record<KnownToolName, Record<string
       reason: { type: "string", minLength: 1, maxLength: 256 },
     },
   },
+  "health.supplies.lookup": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      supply_code: { type: "string", minLength: 1, maxLength: 64, pattern: SKU_PATTERN },
+      category: { type: "string", enum: ["medication", "consumable", "diagnostic"] },
+      controlled_only: { type: "boolean" },
+      limit: { type: "integer", minimum: 1, maximum: 100 },
+    },
+  },
+  "health.metrics.summary": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      from_date: { type: "string", format: "date" },
+      to_date: { type: "string", format: "date" },
+      limit: { type: "integer", minimum: 1, maximum: 90 },
+    },
+  },
+  "health.supplies.adjust_stock": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    oneOf: [
+      {
+        type: "object",
+        additionalProperties: false,
+        required: ["supply_code", "delta", "reason"],
+        properties: {
+          action: { const: "adjust" },
+          supply_code: { type: "string", minLength: 1, maxLength: 64, pattern: SKU_PATTERN },
+          delta: { type: "integer", minimum: -500, maximum: 500, not: { const: 0 } },
+          reason: { type: "string", minLength: 1, maxLength: 256 },
+        },
+      },
+      {
+        type: "object",
+        additionalProperties: false,
+        required: ["action", "target_idempotency_key", "reason"],
+        properties: {
+          action: { const: "rollback" },
+          target_idempotency_key: { type: "string", minLength: 8, maxLength: 128 },
+          reason: { type: "string", minLength: 1, maxLength: 256 },
+        },
+      },
+    ],
+  },
+  "health.formulary.transfer": {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    required: ["supply_code", "from_unit_id", "to_unit_id", "quantity", "reason"],
+    properties: {
+      supply_code: { type: "string", minLength: 1, maxLength: 64, pattern: SKU_PATTERN },
+      from_unit_id: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/branch_id" },
+      to_unit_id: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/branch_id" },
+      quantity: { type: "integer", minimum: 1, maximum: 10_000 },
+      reason: { type: "string", minLength: 1, maxLength: 256 },
+    },
+  },
 });
 
 const rollbackEndpointSchema = {
@@ -189,6 +249,10 @@ const rollbackEndpointSchema = {
     invocation_id: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/uuid" },
     tenant_id: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/tenant_id" },
     branch_id: { $ref: "https://odin.local/schemas/common.schema.json#/$defs/branch_id" },
+    tool_name: {
+      type: "string",
+      enum: ["erp.inventory.rollback_adjustment", "health.supplies.adjust_stock"],
+    },
     idempotency_key: { type: "string", minLength: 8, maxLength: 128 },
     target_idempotency_key: { type: "string", minLength: 8, maxLength: 128 },
     reason: { type: "string", minLength: 1, maxLength: 256 },
@@ -321,10 +385,47 @@ export interface TransferInterbranchArgs {
   reason: string;
 }
 
+export interface HealthSuppliesLookupArgs {
+  supply_code?: string;
+  category?: "medication" | "consumable" | "diagnostic";
+  controlled_only?: boolean;
+  limit?: number;
+}
+
+export interface HealthMetricsSummaryArgs {
+  from_date?: string;
+  to_date?: string;
+  limit?: number;
+}
+
+export interface HealthSupplyAdjustUploadArgs {
+  action?: "adjust";
+  supply_code: string;
+  delta: number;
+  reason: string;
+}
+
+export interface HealthSupplyAdjustRollbackArgs {
+  action: "rollback";
+  target_idempotency_key: string;
+  reason: string;
+}
+
+export type HealthSupplyAdjustArgs = HealthSupplyAdjustUploadArgs | HealthSupplyAdjustRollbackArgs;
+
+export interface HealthFormularyTransferArgs {
+  supply_code: string;
+  from_unit_id: string;
+  to_unit_id: string;
+  quantity: number;
+  reason: string;
+}
+
 export interface RollbackEndpointRequest {
   invocation_id?: string;
   tenant_id?: string;
   branch_id: string;
+  tool_name?: "erp.inventory.rollback_adjustment" | "health.supplies.adjust_stock";
   idempotency_key: string;
   target_idempotency_key: string;
   reason: string;
@@ -357,6 +458,10 @@ export interface ToolArgumentMap {
   "erp.inventory.rollback_adjustment": RollbackAdjustmentArgs;
   "erp.pricing.override": PricingOverrideArgs;
   "erp.inventory.transfer_interbranch": TransferInterbranchArgs;
+  "health.supplies.lookup": HealthSuppliesLookupArgs;
+  "health.metrics.summary": HealthMetricsSummaryArgs;
+  "health.supplies.adjust_stock": HealthSupplyAdjustArgs;
+  "health.formulary.transfer": HealthFormularyTransferArgs;
 }
 
 const EXPECTED_TIER_CLASSIFICATION: Readonly<Record<1 | 2 | 3, string>> = Object.freeze({
@@ -432,6 +537,16 @@ export function validateToolArguments<K extends KnownToolName>(
       return {
         ok: false,
         errors: ["/to_branch: to_branch must differ from from_branch"],
+      };
+    }
+  }
+
+  if (toolName === "health.formulary.transfer") {
+    const rec = args as HealthFormularyTransferArgs;
+    if (rec.from_unit_id === rec.to_unit_id) {
+      return {
+        ok: false,
+        errors: ["/to_unit_id: to_unit_id must differ from from_unit_id"],
       };
     }
   }

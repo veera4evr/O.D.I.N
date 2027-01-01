@@ -182,7 +182,12 @@ async function main() {
   );
 
   const mcpEnv = {
-    ...stripKeys(process.env, ["ODIN_OBO_PRIVATE_KEY_PEM", "DATABASE_ADMIN_URL"]),
+    ...stripKeys(process.env, [
+      "ODIN_OBO_PRIVATE_KEY_PEM",
+      "ODIN_OIDC_PRIVATE_KEY_PEM",
+      "ODIN_SESSION_COOKIE_SECRET",
+      "DATABASE_ADMIN_URL",
+    ]),
     MCP_ERP_HOST: "127.0.0.1",
     MCP_ERP_PORT: String(MCP_PORT),
   };
@@ -197,6 +202,8 @@ async function main() {
   const agentEnv = {
     ...stripKeys(process.env, [
       "ODIN_OBO_PRIVATE_KEY_PEM",
+      "ODIN_OIDC_PRIVATE_KEY_PEM",
+      "ODIN_SESSION_COOKIE_SECRET",
       "DATABASE_ADMIN_URL",
       "DATABASE_APP_URL",
       "DATABASE_URL",
@@ -222,18 +229,21 @@ async function main() {
       waitForHealth("agent-core", `http://127.0.0.1:${AGENT_PORT}`, agentProc),
     ]);
 
-    // Zero-Trust UI process environment: explicitly strip all DB credentials & private keys.
+    // Zero-Trust UI process environment: explicitly strip all DB credentials & private keys,
+    // and enforce real OIDC login gate by default (ODIN_ALLOW_DEV_HARNESS=false).
     const uiEnv = {
       ...stripKeys(process.env, [
         "DATABASE_ADMIN_URL",
         "DATABASE_APP_URL",
         "DATABASE_URL",
         "ODIN_OBO_PRIVATE_KEY_PEM",
+        "ODIN_OIDC_PRIVATE_KEY_PEM",
         "NEXT_PUBLIC_AGENT_CORE_URL",
       ]),
       POLICY_ENGINE_URL: `http://127.0.0.1:${POLICY_PORT}`,
       MCP_ERP_URL: `http://127.0.0.1:${MCP_PORT}`,
       AGENT_CORE_URL: `http://127.0.0.1:${AGENT_PORT}`,
+      ODIN_ALLOW_DEV_HARNESS: "false",
       PORT: String(UI_PORT),
     };
     const uiProc = spawnManaged(

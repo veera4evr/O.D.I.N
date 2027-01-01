@@ -10,11 +10,12 @@ from app.verifier.models import CitationRecord, GroundingVerificationResult, Gro
 if TYPE_CHECKING:
     from app.llm.base import LlmAdapter, VerifierSynthesisOutput
 
-_SKU_RE = re.compile(r"\b(SKU-[A-Za-z0-9._-]+)\b", re.IGNORECASE)
+_SKU_RE = re.compile(r"\b((?:SKU|MED|SUP)-[A-Za-z0-9._-]+)\b", re.IGNORECASE)
 _DOC_CODE_RE = re.compile(
-    r"\b((?:SOP|MGR|HQ|CANARY|DOC|PDF|CSV|XLSX|MD|TXT)-[A-Za-z0-9._-]+)\b",
+    r"\b((?:SOP|MGR|HQ|CANARY|CLIN|PHARM|CMO|DOC|PDF|CSV|XLSX|MD|TXT)-[A-Za-z0-9._-]+)\b",
     re.IGNORECASE,
 )
+_DECIMAL_STR_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 _UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
     re.IGNORECASE,
@@ -72,7 +73,7 @@ def _collect_ground_truth(
         if isinstance(obj, dict):
             for k, v in obj.items():
                 key_lower = str(k).lower()
-                if key_lower == "sku" and isinstance(v, str):
+                if key_lower in ("sku", "supply_code") and isinstance(v, str):
                     allowed_skus.add(v.upper())
                 if key_lower in ("business_date", "created_at", "decided_at", "expires_at") and isinstance(v, str):
                     for dm in _ISO_TS_RE.finditer(v):
@@ -104,8 +105,8 @@ def _collect_ground_truth(
                 dollars = Decimal(cents_int) / Decimal(100)
                 _add_number_variants(allowed_numbers, str(dollars))
                 _add_number_variants(allowed_numbers, f"{dollars:.2f}")
-            elif obj.lstrip("-").isdigit():
-                _add_number_variants(allowed_numbers, obj)
+            elif _DECIMAL_STR_RE.fullmatch(obj.strip()):
+                _add_number_variants(allowed_numbers, obj.strip())
 
     for receipt in tool_receipts:
         walk_receipt(receipt)
@@ -211,8 +212,8 @@ class GroundingVerifier:
         for dm in _ISO_TS_RE.finditer(scrubbed):
             if dm.group(0)[:10] in allowed_dates:
                 scrubbed = scrubbed.replace(dm.group(0), " ")
-        # Replace branch/tenant identifiers containing digits (e.g. tenant_retail_01)
-        scrubbed = re.sub(r"\b(?:tenant|branch)_[a-z0-9_-]+\b", " ", scrubbed, flags=re.IGNORECASE)
+        # Replace branch/unit/tenant identifiers containing digits (e.g. tenant_retail_01, dept_ward_a)
+        scrubbed = re.sub(r"\b(?:tenant|branch|dept)_[a-z0-9_-]+\b", " ", scrubbed, flags=re.IGNORECASE)
 
         for nm in _NUMBER_RE.finditer(scrubbed):
             raw_num = nm.group(1)

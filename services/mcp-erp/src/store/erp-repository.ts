@@ -1,5 +1,41 @@
-import type { HitlStatus, KnownToolName } from "@odin/contracts";
+import type { HitlStatus, KnownToolName, Sector } from "@odin/contracts";
 import type { PoolClient } from "pg";
+
+export interface TenantOrgInfo {
+  readonly tenant_id: string;
+  readonly sector: Sector;
+  readonly is_active: boolean;
+  readonly active_unit_count: number;
+}
+
+export interface WardSupplyRow {
+  readonly id: string;
+  readonly tenant_id: string;
+  readonly unit_id: string;
+  readonly supply_code: string;
+  readonly supply_name: string;
+  readonly category: "medication" | "consumable" | "diagnostic";
+  readonly quantity: number;
+  readonly par_level: number;
+  readonly unit_cost: number;
+  readonly controlled_substance: boolean;
+  readonly required_tier: number;
+  readonly classification: string;
+  readonly updated_at: string;
+}
+
+export interface HealthDeptMetricRow {
+  readonly id: string;
+  readonly tenant_id: string;
+  readonly unit_id: string;
+  readonly metric_date: string;
+  readonly patient_encounters: number;
+  readonly formulary_spend: number;
+  readonly billing_variance: number;
+  readonly compliance_incidents: number;
+  readonly required_tier: number;
+  readonly classification: string;
+}
 
 export interface InventoryRow {
   readonly id: string;
@@ -786,4 +822,238 @@ export async function listHitlApprovals(
     [params.status ?? null, params.limit],
   );
   return rows.map(mapHitlRow);
+}
+
+// ============================================================================
+// Dynamic Org-Chart Sector & Healthcare ERP Repository Queries (under odin_app RLS)
+// ============================================================================
+
+export async function getTenantSectorAndUnitCount(
+  client: PoolClient,
+  tenantId: string,
+): Promise<TenantOrgInfo | null> {
+  const { rows } = await client.query<{
+    tenant_id: string;
+    sector: Sector;
+    is_active: boolean;
+    active_unit_count: number;
+  }>(
+    `SELECT t.tenant_id,
+            t.sector,
+            t.is_active,
+            (SELECT count(*)::int FROM org_units u WHERE u.tenant_id = t.tenant_id AND u.is_active = true) AS active_unit_count
+       FROM org_tenants t
+      WHERE t.tenant_id = $1`,
+    [tenantId],
+  );
+  const row = rows[0];
+  if (!row) {
+    return null;
+  }
+  return {
+    tenant_id: row.tenant_id,
+    sector: row.sector,
+    is_active: row.is_active,
+    active_unit_count: Number(row.active_unit_count),
+  };
+}
+
+function mapWardSupplyRow(raw: Record<string, unknown>): WardSupplyRow {
+  return {
+    id: String(raw.id),
+    tenant_id: String(raw.tenant_id),
+    unit_id: String(raw.unit_id),
+    supply_code: String(raw.supply_code),
+    supply_name: String(raw.supply_name),
+    category: String(raw.category) as WardSupplyRow["category"],
+    quantity: Number(raw.quantity),
+    par_level: Number(raw.par_level),
+    unit_cost: Number(raw.unit_cost),
+    controlled_substance: Boolean(raw.controlled_substance),
+    required_tier: Number(raw.required_tier),
+    classification: String(raw.classification),
+    updated_at: normalizeIsoTimestamp(raw.updated_at),
+  };
+}
+
+export async function lookupWardSupplies(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly unitId: string;
+    readonly supplyCode?: string;
+    readonly category?: string;
+    readonly controlledOnly?: boolean;
+    readonly limit: number;
+  },
+): Promise<WardSupplyRow[]> {
+  const { rows } = await client.query<Record<string, unknown>>(
+    `SELECT id, tenant_id, unit_id, supply_code, supply_name, category,
+            quantity, par_level, unit_cost, controlled_substance,
+            required_tier, classification, updated_at
+       FROM health_ward_supplies
+      WHERE tenant_id = $1
+        AND unit_id = $2
+        AND ($3::text IS NULL OR supply_code = $3)
+        AND ($4::text IS NULL OR category = $4)
+        AND ($5::boolean IS NULL OR controlled_substance = $5)
+      ORDER BY supply_code ASC
+      LIMIT $6`,
+    [
+      params.tenantId,
+      params.unitId,
+      params.supplyCode ?? null,
+      params.category ?? null,
+      params.controlledOnly ?? null,
+      params.limit,
+    ],
+  );
+  return rows.map(mapWardSupplyRow);
+}
+
+export async function getWardSupplyForUpdate(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly unitId: string;
+    readonly supplyCode: string;
+  },
+): Promise<WardSupplyRow | null> {
+  const { rows } = await client.query<Record<string, unknown>>(
+    `SELECT id, tenant_id, unit_id, supply_code, supply_name, category,
+            quantity, par_level, unit_cost, controlled_substance,
+            required_tier, classification, updated_at
+       FROM health_ward_supplies
+      WHERE tenant_id = $1
+        AND unit_id = $2
+        AND supply_code = $3
+      FOR UPDATE`,
+    [params.tenantId, params.unitId, params.supplyCode],
+  );
+  return rows[0] ? mapWardSupplyRow(rows[0]) : null;
+}
+
+export async function getWardSupplyReadOnly(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly unitId: string;
+    readonly supplyCode: string;
+  },
+): Promise<WardSupplyRow | null> {
+  const { rows } = await client.query<Record<string, unknown>>(
+    `SELECT id, tenant_id, unit_id, supply_code, supply_name, category,
+            quantity, par_level, unit_cost, controlled_substance,
+            required_tier, classification, updated_at
+       FROM health_ward_supplies
+      WHERE tenant_id = $1
+        AND unit_id = $2
+        AND supply_code = $3`,
+    [params.tenantId, params.unitId, params.supplyCode],
+  );
+  return rows[0] ? mapWardSupplyRow(rows[0]) : null;
+}
+
+export async function updateWardSupplyQuantity(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly unitId: string;
+    readonly supplyCode: string;
+    readonly nextQuantity: number;
+  },
+): Promise<WardSupplyRow> {
+  const { rows } = await client.query<Record<string, unknown>>(
+    `UPDATE health_ward_supplies
+        SET quantity = $4,
+            updated_at = now()
+      WHERE tenant_id = $1
+        AND unit_id = $2
+        AND supply_code = $3
+      RETURNING id, tenant_id, unit_id, supply_code, supply_name, category,
+                quantity, par_level, unit_cost, controlled_substance,
+                required_tier, classification, updated_at`,
+    [params.tenantId, params.unitId, params.supplyCode, params.nextQuantity],
+  );
+  if (!rows[0]) {
+    throw new Error(`FAIL_CLOSED: ward supply row missing during update (${params.unitId}/${params.supplyCode})`);
+  }
+  return mapWardSupplyRow(rows[0]);
+}
+
+export async function upsertTransferredWardSupply(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly targetUnitId: string;
+    readonly sourceTemplate: WardSupplyRow;
+    readonly addedQuantity: number;
+  },
+): Promise<WardSupplyRow> {
+  const { rows } = await client.query<Record<string, unknown>>(
+    `INSERT INTO health_ward_supplies (
+       tenant_id, unit_id, supply_code, supply_name, category,
+       quantity, par_level, unit_cost, controlled_substance, required_tier, classification
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     ON CONFLICT (tenant_id, unit_id, supply_code) DO UPDATE
+       SET quantity = health_ward_supplies.quantity + EXCLUDED.quantity,
+           updated_at = now()
+     RETURNING id, tenant_id, unit_id, supply_code, supply_name, category,
+               quantity, par_level, unit_cost, controlled_substance,
+               required_tier, classification, updated_at`,
+    [
+      params.tenantId,
+      params.targetUnitId,
+      params.sourceTemplate.supply_code,
+      params.sourceTemplate.supply_name,
+      params.sourceTemplate.category,
+      params.addedQuantity,
+      params.sourceTemplate.par_level,
+      params.sourceTemplate.unit_cost,
+      params.sourceTemplate.controlled_substance,
+      params.sourceTemplate.required_tier,
+      params.sourceTemplate.classification,
+    ],
+  );
+  if (!rows[0]) {
+    throw new Error("FAIL_CLOSED: failed to upsert destination ward supply row");
+  }
+  return mapWardSupplyRow(rows[0]);
+}
+
+export async function queryHealthDeptMetrics(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly unitId: string;
+    readonly fromDate?: string;
+    readonly toDate?: string;
+    readonly limit: number;
+  },
+): Promise<HealthDeptMetricRow[]> {
+  const { rows } = await client.query<Record<string, unknown>>(
+    `SELECT id, tenant_id, unit_id, metric_date, patient_encounters,
+            formulary_spend, billing_variance, compliance_incidents,
+            required_tier, classification
+       FROM health_dept_metrics
+      WHERE tenant_id = $1
+        AND unit_id = $2
+        AND ($3::date IS NULL OR metric_date >= $3::date)
+        AND ($4::date IS NULL OR metric_date <= $4::date)
+      ORDER BY metric_date DESC
+      LIMIT $5`,
+    [params.tenantId, params.unitId, params.fromDate ?? null, params.toDate ?? null, params.limit],
+  );
+  return rows.map((raw) => ({
+    id: String(raw.id),
+    tenant_id: String(raw.tenant_id),
+    unit_id: String(raw.unit_id),
+    metric_date: normalizeDateOnly(raw.metric_date),
+    patient_encounters: Number(raw.patient_encounters),
+    formulary_spend: Number(raw.formulary_spend),
+    billing_variance: Number(raw.billing_variance),
+    compliance_incidents: Number(raw.compliance_incidents),
+    required_tier: Number(raw.required_tier),
+    classification: String(raw.classification),
+  }));
 }

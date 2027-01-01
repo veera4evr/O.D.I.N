@@ -10,6 +10,7 @@ from app.contracts.models import (
     DataClassificationLiteral,
     IdempotencyKey,
     PolicyPrincipal,
+    SectorLiteral,
     StrictContractModel,
     TenantOrBranchId,
 )
@@ -53,6 +54,7 @@ class AgentQueryRequest(StrictContractModel):
 
 class AgentQueryResponse(StrictContractModel):
     request_id: UUID
+    tenant_sector: SectorLiteral = "retail"
     status: Literal[
         "COMPLETED",
         "SHADOW_PREVIEW",
@@ -99,6 +101,7 @@ class HitlResumeResponse(StrictContractModel):
 class RollbackRequest(StrictContractModel):
     principal: PolicyPrincipal
     branch_id: TenantOrBranchId
+    tool_name: Literal["erp.inventory.rollback_adjustment", "health.supplies.adjust_stock"] | None = None
     idempotency_key: IdempotencyKey
     target_idempotency_key: IdempotencyKey
     reason: Annotated[str, Field(min_length=1, max_length=256)]
@@ -107,6 +110,7 @@ class RollbackRequest(StrictContractModel):
 
 class RollbackResponse(StrictContractModel):
     request_id: UUID
+    tenant_sector: SectorLiteral = "retail"
     status: Literal["EXECUTED", "REPLAYED", "SHADOW_PREVIEW", "DENIED", "BLOCKED_GROUNDING", "ERROR"]
     verdict: Literal["ALLOW", "DENY", "SHADOW", "ROLLED_BACK", "ERROR"]
     reason_code: str
@@ -129,6 +133,7 @@ class DocumentsIngestChunkPreview(StrictContractModel):
 
 class DocumentsIngestResponse(StrictContractModel):
     request_id: UUID
+    tenant_sector: SectorLiteral = "retail"
     status: Literal["EXECUTED", "REPLAYED", "SHADOW_PREVIEW", "DENIED", "ERROR"]
     verdict: Literal["ALLOW", "DENY", "SHADOW", "ERROR"]
     reason_code: str

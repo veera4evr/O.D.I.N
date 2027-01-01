@@ -158,11 +158,27 @@ export async function verifyAuditChain() {
     const { rows: tenantRows } = await adminClient.query(
       "SELECT DISTINCT tenant_id FROM audit_logs ORDER BY tenant_id",
     );
-    assert.ok(tenantRows.length >= 2, "Expected seeded audit chains for at least 2 tenants");
+    assert.ok(tenantRows.length >= 3, "Expected seeded audit chains for retail, canary, and healthcare tenants");
+
+    const { rows: unitRows } = await adminClient.query(
+      "SELECT tenant_id, unit_id FROM org_units WHERE is_active = true ORDER BY unit_id ASC",
+    );
+    const sampleUnitByTenant = new Map();
+    for (const u of unitRows) {
+      if (!sampleUnitByTenant.has(u.tenant_id)) {
+        sampleUnitByTenant.set(u.tenant_id, u.unit_id);
+      }
+    }
 
     const verifiedTenants = [];
     for (const { tenant_id: tenantId } of tenantRows) {
-      const sampleBranch = tenantId === "tenant_canary_02" ? "branch_east" : "branch_north";
+      const sampleBranch =
+        sampleUnitByTenant.get(tenantId) ??
+        (tenantId === "tenant_system"
+          ? "branch_system"
+          : tenantId === "tenant_canary_02"
+            ? "branch_east"
+            : "branch_north");
       await appClient.query("BEGIN");
       let rows;
       try {

@@ -1085,3 +1085,174 @@ test("erp.docs.ingest policy enforcement: Tier 1 DENY_TIER_INSUFFICIENT, Tier 2 
   assert.equal(t3Canary.decision.verdict, "DENY");
   assert.equal(t3Canary.decision.reason_code, "DENY_CROSS_TENANT");
 });
+
+test("OIDC IdP key separation, scrypt verifier, Healthcare policy, and cross-sector isolation", async () => {
+  const bundle = loadPolicyEngineBundle();
+  const oidcIdp = new policyEngineExports.OidcIdentityProvider(bundle);
+  const jwks = oidcIdp.getJwks();
+  assert.equal(jwks.keys.length, 1);
+  assert.equal(jwks.keys[0].alg, "EdDSA");
+  assert.equal(jwks.keys[0].crv, "Ed25519");
+  assert.notEqual(jwks.keys[0].kid, bundle.config.keyId);
+
+  const idTok = oidcIdp.issueIdToken({
+    sub: "nurse_ward_a_01",
+    email: "nurse_ward_a_01@health.odin.local",
+    name: "Clara Reyes, RN",
+    role_title: "Charge Nurse (Ward A)",
+    tenant_id: "tenant_health_01",
+    sector: "healthcare",
+    tier: 1,
+    branch_id: "dept_ward_a",
+    authorized_branches: ["dept_ward_a"],
+  });
+  const verifiedOidc = oidcIdp.verifyIdToken(idTok.id_token);
+  assert.equal(verifiedOidc.sub, "nurse_ward_a_01");
+  assert.equal(verifiedOidc.sector, "healthcare");
+  assert.equal(verifiedOidc.tier, 1);
+
+  // Strict OBO vs OIDC key separation: OBO verifier MUST reject OIDC JWT
+  assert.throws(
+    () =>
+      verifyOboToken(idTok.id_token, bundle.config.publicKeyPem, {
+        iss: bundle.config.oidcIssuer,
+        aud: bundle.config.oidcAudience,
+        kid: bundle.config.keyId,
+      }),
+    /DENY_INVALID_TOKEN/,
+  );
+
+  // Reject alg=HS256 and alg=none on OIDC IdP
+  const [, payloadSeg, sigSeg] = idTok.id_token.split(".");
+  assert.throws(
+    () =>
+      oidcIdp.verifyIdToken(
+        `${b64url(JSON.stringify({ alg: "HS256", typ: "JWT", kid: jwks.keys[0].kid }))}.${payloadSeg}.${sigSeg}`,
+      ),
+    /AUTH_INVALID_TOKEN/,
+  );
+  assert.throws(
+    () =>
+      oidcIdp.verifyIdToken(
+        `${b64url(JSON.stringify({ alg: "none", typ: "JWT", kid: jwks.keys[0].kid }))}.${payloadSeg}.`,
+      ),
+    /AUTH_INVALID_TOKEN/,
+  );
+
+  // Scrypt verification & malformed/wrong password failure
+  const nurseHash =
+    "scrypt$16384$8$1$de380dc5cd053660ea54dd2310dccc45$f8b2447d38c9c28d6eaa034325082c04f8c180dc5256cd526117c8dac73e16a8e1a48bad37c617222712245a77e5aede3971fb6493e96c29940233ecb4d46f3c";
+  assert.equal(await policyEngineExports.verifyScryptPassword("OdinDemo!2026", nurseHash), true);
+  assert.equal(await policyEngineExports.verifyScryptPassword("WrongPass!", nurseHash), false);
+  await policyEngineExports.verifyDummyPasswordScrypt("probe_password");
+
+  // Healthcare vs Retail policy & cross-sector isolation
+  const store = new TenantPolicyStore(true);
+  const retailCallingHealth = evaluatePolicyRequest(
+    {
+      principal: {
+        sub: "manager_north_01",
+        tenant_id: "tenant_retail_01",
+        tier: 2,
+        branch_id: "branch_north",
+      },
+      requested_action: {
+        tool_name: "health.supplies.lookup",
+        risk_class: 0,
+        target_tenant_id: "tenant_retail_01",
+        target_branch_id: "branch_north",
+        shadow_mode: true,
+      },
+    },
+    store,
+  );
+  assert.equal(retailCallingHealth.decision.verdict, "DENY");
+  assert.equal(retailCallingHealth.decision.reason_code, "DENY_SECTOR_MISMATCH");
+
+  const healthCallingRetail = evaluatePolicyRequest(
+    {
+      principal: {
+        sub: "pharmacist_lead_02",
+        tenant_id: "tenant_health_01",
+        tier: 2,
+        branch_id: "dept_pharmacy",
+      },
+      requested_action: {
+        tool_name: "erp.inventory.lookup",
+        risk_class: 0,
+        target_tenant_id: "tenant_health_01",
+        target_branch_id: "dept_pharmacy",
+        shadow_mode: true,
+      },
+    },
+    store,
+  );
+  assert.equal(healthCallingRetail.decision.verdict, "DENY");
+  assert.equal(healthCallingRetail.decision.reason_code, "DENY_SECTOR_MISMATCH");
+
+  // Shared erp.docs.search allowed for Nurse Tier 1; health.metrics.summary denied for Tier 1
+  const nurseDocs = evaluatePolicyRequest(
+    {
+      principal: {
+        sub: "nurse_ward_a_01",
+        tenant_id: "tenant_health_01",
+        tier: 1,
+        branch_id: "dept_ward_a",
+      },
+      requested_action: {
+        tool_name: "erp.docs.search",
+        risk_class: 0,
+        target_tenant_id: "tenant_health_01",
+        target_branch_id: "dept_ward_a",
+        shadow_mode: true,
+      },
+    },
+    store,
+  );
+  assert.equal(nurseDocs.decision.verdict, "ALLOW");
+  assert.equal(nurseDocs.decision.tenant_sector, "healthcare");
+
+  const nurseMetricsDeny = evaluatePolicyRequest(
+    {
+      principal: {
+        sub: "nurse_ward_a_01",
+        tenant_id: "tenant_health_01",
+        tier: 1,
+        branch_id: "dept_ward_a",
+      },
+      requested_action: {
+        tool_name: "health.metrics.summary",
+        risk_class: 0,
+        target_tenant_id: "tenant_health_01",
+        target_branch_id: "dept_ward_a",
+        shadow_mode: true,
+      },
+    },
+    store,
+  );
+  assert.equal(nurseMetricsDeny.decision.verdict, "DENY");
+  assert.equal(nurseMetricsDeny.decision.reason_code, "DENY_TIER_INSUFFICIENT");
+
+  // Tier 2 Pharmacist Class 2 transfer staged in PENDING_HITL (OBO capped at max_risk_class: 1)
+  const pharmTransferStage = evaluatePolicyRequest(
+    {
+      principal: {
+        sub: "pharmacist_lead_02",
+        tenant_id: "tenant_health_01",
+        tier: 2,
+        branch_id: "dept_pharmacy",
+      },
+      requested_action: {
+        tool_name: "health.formulary.transfer",
+        risk_class: 2,
+        target_tenant_id: "tenant_health_01",
+        target_branch_id: "dept_ward_a",
+        shadow_mode: false,
+      },
+    },
+    store,
+  );
+  assert.equal(pharmTransferStage.decision.verdict, "ALLOW");
+  assert.equal(pharmTransferStage.decision.reason_code, "ALLOWED_PENDING_HITL");
+  assert.equal(pharmTransferStage.tokenMaxRiskClass, 1);
+});

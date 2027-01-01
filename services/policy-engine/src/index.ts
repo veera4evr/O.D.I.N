@@ -2,12 +2,19 @@ import type { Server } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PostgresAuditWriter, type AuditWriter } from "./audit/audit-writer.js";
+import { OidcIdentityProvider } from "./auth/oidc-idp.js";
 import { loadPolicyEngineBundle } from "./config/env.js";
-import { TenantPolicyStore } from "./evaluator/tenant-policy.js";
+import {
+  PostgresTenantPolicyRepository,
+  TenantPolicyStore,
+  type TenantPolicyRepository,
+} from "./evaluator/tenant-policy.js";
 import { createPolicyEngineServer } from "./server/app.js";
 import { OboTokenIssuer } from "./tokens/obo-issuer.js";
 
 export * from "./audit/audit-writer.js";
+export * from "./auth/oidc-idp.js";
+export * from "./auth/password.js";
 export * from "./evaluator/policy-evaluator.js";
 export * from "./evaluator/request-validators.js";
 export * from "./evaluator/tenant-policy.js";
@@ -18,6 +25,8 @@ export * from "./tokens/obo-issuer.js";
 export interface PolicyEngineRuntime {
   readonly server: Server;
   readonly tenantStore: TenantPolicyStore;
+  readonly tenantRepository: TenantPolicyRepository;
+  readonly oidcIdp: OidcIdentityProvider;
   readonly tokenIssuer: OboTokenIssuer;
   readonly auditWriter: AuditWriter;
   readonly host: string;
@@ -33,6 +42,7 @@ export function createPolicyEngineRuntime(options?: {
   rootEnvPath?: string;
   databaseAppUrlOverride?: string;
   auditWriterOverride?: AuditWriter;
+  tenantRepositoryOverride?: TenantPolicyRepository;
   hostOverride?: string;
   portOverride?: number;
   shadowModeDefaultOverride?: boolean;
@@ -55,13 +65,25 @@ export function createPolicyEngineRuntime(options?: {
   const bundle = loadPolicyEngineBundle(bundleOptions);
   const shadowModeDefault =
     options?.shadowModeDefaultOverride ?? bundle.config.shadowModeDefault;
-  const tenantStore = new TenantPolicyStore(shadowModeDefault);
+  const tenantStore = new TenantPolicyStore(
+    shadowModeDefault,
+    undefined,
+    bundle.config.requireRegisteredPrincipal,
+  );
+  const tenantRepository =
+    options?.tenantRepositoryOverride ??
+    new PostgresTenantPolicyRepository(bundle.config.databaseAppUrl, {
+      requireRegisteredPrincipal: bundle.config.requireRegisteredPrincipal,
+    });
+  const oidcIdp = new OidcIdentityProvider(bundle);
   const tokenIssuer = new OboTokenIssuer(bundle);
   const auditWriter =
     options?.auditWriterOverride ?? new PostgresAuditWriter(bundle.config.databaseAppUrl);
 
   const server = createPolicyEngineServer({
     tenantStore,
+    tenantRepository,
+    oidcIdp,
     tokenIssuer,
     auditWriter,
   });
@@ -72,15 +94,19 @@ export function createPolicyEngineRuntime(options?: {
   return {
     server,
     tenantStore,
+    tenantRepository,
+    oidcIdp,
     tokenIssuer,
     auditWriter,
     host,
     port,
     async close(): Promise<void> {
       server.closeIdleConnections?.();
+      server.closeAllConnections?.();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
+      await tenantRepository.close();
       await auditWriter.close();
     },
   };

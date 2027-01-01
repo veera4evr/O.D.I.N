@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -33,6 +33,7 @@ class LlmAdapter(Protocol):
         masked_tools: list[MaskedToolDefinition],
         documents: list[RetrievedDocument],
         prompt_injection_detected: bool,
+        tenant_sector: Literal["retail", "healthcare"] = "retail",
     ) -> PlannerPlan: ...
 
     async def synthesize_response(

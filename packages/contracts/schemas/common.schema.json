@@ -33,9 +33,17 @@
       "type": "string",
       "enum": ["operational", "branch_confidential", "hq_restricted"]
     },
+    "sector": {
+      "type": "string",
+      "enum": ["retail", "healthcare"]
+    },
+    "tool_sector": {
+      "type": "string",
+      "enum": ["retail", "healthcare", "shared"]
+    },
     "tool_name": {
       "type": "string",
-      "pattern": "^erp\\.[a-z0-9_]+\\.[a-z0-9_]+$"
+      "pattern": "^(erp|health)\\.[a-z0-9_]+\\.[a-z0-9_]+$"
     },
     "uuid": {
       "type": "string",

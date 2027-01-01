@@ -76,10 +76,12 @@ class McpClient:
             )
         return body
 
-    async def get_tools_manifest(self) -> list[dict[str, Any]]:
+    async def get_tools_manifest(self, *, sector: str | None = None) -> list[dict[str, Any]]:
+        params = {"sector": sector} if sector in ("retail", "healthcare") else None
         try:
             resp = await self._http.get(
                 f"{self._base_url}/v1/tools/manifest",
+                params=params,
                 timeout=self._config.http_timeout_seconds,
             )
         except httpx.HTTPError as exc:

@@ -1,9 +1,9 @@
 import { getBackendServiceUrls } from "@/lib/server/backend-config";
 import {
+  authenticateBffRequest,
   evaluateOboToolSession,
   fetchUpstreamJson,
   noStoreJson,
-  resolvePersonaFromHeader,
 } from "@/lib/server/odin-proxy";
 
 export const dynamic = "force-dynamic";
@@ -16,6 +16,7 @@ const ALLOWED_EVENT_TYPES = new Set([
   "CLASS1_ROLLBACK",
   "HITL_SUBMITTED",
   "HITL_DECISION",
+  "AUTH_EVENT",
   "SECURITY_VIOLATION",
 ]);
 
@@ -29,8 +30,8 @@ const ALLOWED_VERDICTS = new Set([
 ]);
 
 export async function GET(request: Request): Promise<Response> {
-  const personaRes = resolvePersonaFromHeader(request);
-  if (!personaRes.ok) return personaRes.response;
+  const auth = await authenticateBffRequest(request);
+  if (!auth.ok) return auth.response;
 
   const { searchParams } = new URL(request.url);
   const eventType = searchParams.get("event_type");
@@ -83,16 +84,16 @@ export async function GET(request: Request): Promise<Response> {
   }
 
   const oboSession = await evaluateOboToolSession({
-    principal: personaRes.principal,
-    toolName: "erp.inventory.lookup",
+    principal: auth.principal,
+    toolName: "erp.docs.search",
     shadowMode: true,
   });
   if (!oboSession.ok || !oboSession.oboToken) {
     return noStoreJson(
       {
         ...oboSession.rawData,
-        served_for_persona_id: personaRes.personaId,
-        served_for_tenant_id: personaRes.principal.tenant_id,
+        served_for_persona_id: auth.personaId,
+        served_for_tenant_id: auth.principal.tenant_id,
       },
       oboSession.status === 200 ? 403 : oboSession.status,
     );
@@ -107,13 +108,14 @@ export async function GET(request: Request): Promise<Response> {
   const upstream = await fetchUpstreamJson(`${mcpErpUrl}/v1/audit/logs?${qs.toString()}`, {
     method: "GET",
     headers: { Authorization: `Bearer ${oboSession.oboToken}` },
+    timeoutMs: 45_000,
   });
 
   return noStoreJson(
     {
       ...upstream.data,
-      served_for_persona_id: personaRes.personaId,
-      served_for_tenant_id: personaRes.principal.tenant_id,
+      served_for_persona_id: auth.personaId,
+      served_for_tenant_id: auth.principal.tenant_id,
     },
     upstream.status,
   );

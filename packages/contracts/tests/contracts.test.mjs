@@ -32,9 +32,11 @@ const VALIDATORS = {
 test("all 6 contract schemas are registered and tool manifests validate fail-closed", () => {
   assert.equal(Object.keys(CONTRACT_SCHEMA_FILES).length, 6);
   const toolNames = Object.keys(TOOL_MANIFESTS);
-  assert.equal(toolNames.length, 8);
+  assert.equal(toolNames.length, 12);
   assert.equal(getToolManifest("erp.docs.ingest")?.risk_class, 1);
   assert.equal(getToolManifest("erp.docs.ingest")?.min_tier, 2);
+  assert.equal(getToolManifest("health.supplies.lookup")?.sector, "healthcare");
+  assert.equal(getToolManifest("health.formulary.transfer")?.requires_hitl, true);
 
   for (const manifest of Object.values(TOOL_MANIFESTS)) {
     const res = validateToolManifest(manifest);

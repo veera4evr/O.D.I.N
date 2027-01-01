@@ -1,7 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PHASE1_PERSONAS, resolvePersonaPreset } from "@/lib/personas";
+import {
+  PHASE1_PERSONAS,
+  buildPersonaPresetFromSession,
+  resolvePersonaPreset,
+} from "@/lib/personas";
 import {
   type ChannelFetchTicket,
   ScopedFetchManager,
@@ -10,10 +14,13 @@ import {
 import type {
   AgentQueryResponse,
   AuditLogsResponse,
+  AuthSessionResponse,
+  AuthSessionUser,
   DocumentsIngestResponse,
   HitlApprovalsResponse,
   HitlResumeResponse,
   LlmTelemetry,
+  OrgChartResolution,
   PersonaId,
   RollbackResponse,
   ServicesHealthResponse,
@@ -22,6 +29,7 @@ import type {
 import { HostErpWorkspace } from "./host-erp-workspace";
 import { PersonaAuthBar } from "./persona-auth-bar";
 import { SidecarDrawer, type SidecarTab } from "./sidecar-drawer";
+import { SignInModal } from "./sign-in-modal";
 
 interface ActiveIdentityScope {
   readonly personaId: PersonaId;
@@ -38,11 +46,21 @@ async function fetchHealthPayload(signal: AbortSignal): Promise<ServicesHealthRe
   }
 }
 
+async function fetchAuthSession(signal: AbortSignal): Promise<AuthSessionResponse | null> {
+  try {
+    const res = await fetch("/api/odin/auth/session", { cache: "no-store", signal });
+    return (await res.json().catch(() => null)) as AuthSessionResponse | null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchWorkspacePayload(
   targetPersonaId: PersonaId,
   branchId: string,
+  authMode: "oidc_session" | "dev_harness",
   signal: AbortSignal,
-): Promise<WorkspaceSnapshot | null> {
+): Promise<{ status: number; data: WorkspaceSnapshot | null }> {
   try {
     const res = await fetch("/api/odin/workspace", {
       method: "POST",
@@ -50,36 +68,51 @@ async function fetchWorkspacePayload(
       signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        persona_id: targetPersonaId,
+        ...(authMode === "dev_harness" ? { persona_id: targetPersonaId } : {}),
         inspect_branch_id: branchId,
       }),
     });
-    return (await res.json().catch(() => null)) as WorkspaceSnapshot | null;
+    if (res.status === 401) {
+      return { status: 401, data: null };
+    }
+    return {
+      status: res.status,
+      data: (await res.json().catch(() => null)) as WorkspaceSnapshot | null,
+    };
   } catch {
-    return null;
+    return { status: 0, data: null };
   }
 }
 
 async function fetchHitlPayload(
   targetPersonaId: PersonaId,
   statusFilter: string,
+  authMode: "oidc_session" | "dev_harness",
   signal: AbortSignal,
-): Promise<HitlApprovalsResponse | null> {
+): Promise<{ status: number; data: HitlApprovalsResponse | null }> {
   try {
     const qs = new URLSearchParams({ limit: "50" });
     if (statusFilter && statusFilter !== "ALL") {
       qs.set("status", statusFilter);
     }
+    const headers: Record<string, string> = {};
+    if (authMode === "dev_harness") {
+      headers["x-odin-persona-id"] = targetPersonaId;
+    }
     const res = await fetch(`/api/odin/hitl/approvals?${qs.toString()}`, {
       method: "GET",
       cache: "no-store",
       signal,
-      headers: { "x-odin-persona-id": targetPersonaId },
+      headers,
     });
-    if (!res.ok) return null;
-    return (await res.json().catch(() => null)) as HitlApprovalsResponse | null;
+    if (res.status === 401) return { status: 401, data: null };
+    if (!res.ok) return { status: res.status, data: null };
+    return {
+      status: res.status,
+      data: (await res.json().catch(() => null)) as HitlApprovalsResponse | null,
+    };
   } catch {
-    return null;
+    return { status: 0, data: null };
   }
 }
 
@@ -87,29 +120,48 @@ async function fetchAuditPayload(
   targetPersonaId: PersonaId,
   eventType: string,
   verdict: string,
+  authMode: "oidc_session" | "dev_harness",
   signal: AbortSignal,
-): Promise<AuditLogsResponse | null> {
+): Promise<{ status: number; data: AuditLogsResponse | null }> {
   try {
     const qs = new URLSearchParams({ limit: "60" });
     if (eventType) qs.set("event_type", eventType);
     if (verdict) qs.set("verdict", verdict);
+    const headers: Record<string, string> = {};
+    if (authMode === "dev_harness") {
+      headers["x-odin-persona-id"] = targetPersonaId;
+    }
     const res = await fetch(`/api/odin/audit/logs?${qs.toString()}`, {
       method: "GET",
       cache: "no-store",
       signal,
-      headers: { "x-odin-persona-id": targetPersonaId },
+      headers,
     });
-    if (!res.ok) return null;
-    return (await res.json().catch(() => null)) as AuditLogsResponse | null;
+    if (res.status === 401) return { status: 401, data: null };
+    if (!res.ok) return { status: res.status, data: null };
+    return {
+      status: res.status,
+      data: (await res.json().catch(() => null)) as AuditLogsResponse | null,
+    };
   } catch {
-    return null;
+    return { status: 0, data: null };
   }
 }
 
 export function OdinShell() {
   const initialPersona = PHASE1_PERSONAS[0]!;
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [authMode, setAuthMode] = useState<"oidc_session" | "dev_harness">("oidc_session");
+  const [devHarnessEnabled, setDevHarnessEnabled] = useState(false);
+  const [showSignInModal, setShowSignInModal] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthSessionUser | null>(null);
+  const [orgChart, setOrgChart] = useState<OrgChartResolution | null>(null);
+
   const [personaId, setPersonaId] = useState<PersonaId>(initialPersona.id);
-  const activePersona = resolvePersonaPreset(personaId) ?? initialPersona;
+  const activePersona = authUser
+    ? buildPersonaPresetFromSession(authUser, orgChart)
+    : (resolvePersonaPreset(personaId) ?? initialPersona);
 
   const [inspectBranch, setInspectBranch] = useState<string>(activePersona.defaultInspectBranch);
   const [drawerOpen, setDrawerOpen] = useState(true);
@@ -127,7 +179,7 @@ export function OdinShell() {
   const [healthLoading, setHealthLoading] = useState(true);
 
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot | null>(null);
-  const [workspaceLoading, setWorkspaceLoading] = useState(true);
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
 
   const [lastQueryResult, setLastQueryResult] = useState<AgentQueryResponse | null>(null);
   const [lastIngestResult, setLastIngestResult] = useState<DocumentsIngestResponse | null>(null);
@@ -135,21 +187,43 @@ export function OdinShell() {
   const [shadowSourceLabel, setShadowSourceLabel] = useState<string | null>(null);
 
   const [approvalsResponse, setApprovalsResponse] = useState<HitlApprovalsResponse | null>(null);
-  const [approvalsLoading, setApprovalsLoading] = useState(true);
+  const [approvalsLoading, setApprovalsLoading] = useState(false);
   const [hitlStatusFilter, setHitlStatusFilter] = useState("PENDING_HITL");
 
   const [auditData, setAuditData] = useState<AuditLogsResponse | null>(null);
-  const [auditLoading, setAuditLoading] = useState(true);
+  const [auditLoading, setAuditLoading] = useState(false);
   const [auditEventTypeFilter, setAuditEventTypeFilter] = useState("");
   const [auditVerdictFilter, setAuditVerdictFilter] = useState("");
 
+  const clearAllScopedClientState = useCallback(() => {
+    fetchManager.beginScopeReset(["health", "workspace", "hitl", "audit"]);
+    setWorkspace(null);
+    setWorkspaceLoading(false);
+    setApprovalsResponse(null);
+    setApprovalsLoading(false);
+    setAuditData(null);
+    setAuditLoading(false);
+    setLastQueryResult(null);
+    setLastIngestResult(null);
+    setShadowDiff(null);
+    setShadowSourceLabel(null);
+  }, [fetchManager]);
+
+  const handleSessionExpired = useCallback(() => {
+    clearAllScopedClientState();
+    setAuthenticated(false);
+    setAuthUser(null);
+    setOrgChart(null);
+    setShowSignInModal(true);
+  }, [clearAllScopedClientState]);
+
   useEffect(() => {
     latestIdentityRef.current = {
-      personaId,
+      personaId: activePersona.id,
       tenantId: activePersona.principal.tenant_id,
       inspectBranch,
     };
-  }, [personaId, activePersona.principal.tenant_id, inspectBranch]);
+  }, [activePersona.id, activePersona.principal.tenant_id, inspectBranch]);
 
   useEffect(() => {
     return () => {
@@ -157,7 +231,50 @@ export function OdinShell() {
     };
   }, [fetchManager]);
 
+  // Initial OIDC Session + Health bootstrap
   useEffect(() => {
+    const controller = new AbortController();
+    async function initAuthAndHealth() {
+      const [sessionRes, healthRes] = await Promise.all([
+        fetchAuthSession(controller.signal),
+        fetchHealthPayload(controller.signal),
+      ]);
+      if (controller.signal.aborted) return;
+
+      setHealth(healthRes);
+      setHealthLoading(false);
+
+      const harnessAllowed = Boolean(sessionRes?.dev_harness_enabled);
+      setDevHarnessEnabled(harnessAllowed);
+
+      if (sessionRes?.authenticated && sessionRes.user) {
+        setAuthUser(sessionRes.user);
+        setOrgChart(sessionRes.org_chart ?? null);
+        setAuthMode("oidc_session");
+        setAuthenticated(true);
+        setShowSignInModal(false);
+        setPersonaId(sessionRes.user.sub);
+        setInspectBranch(sessionRes.user.branch_id);
+        latestIdentityRef.current = {
+          personaId: sessionRes.user.sub,
+          tenantId: sessionRes.user.tenant_id,
+          inspectBranch: sessionRes.user.branch_id,
+        };
+      } else {
+        setAuthenticated(false);
+        setShowSignInModal(true);
+      }
+      setAuthChecked(true);
+    }
+    void initAuthAndHealth();
+    return () => {
+      controller.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authChecked || !authenticated) return;
+
     const healthTicket = fetchManager.startChannelFetch("health");
     const wsTicket = fetchManager.startChannelFetch("workspace");
 
@@ -175,7 +292,17 @@ export function OdinShell() {
     }
 
     async function hydrateWorkspace() {
-      const json = await fetchWorkspacePayload(personaId, inspectBranch, wsTicket.signal);
+      setWorkspaceLoading(true);
+      const { status, data: json } = await fetchWorkspacePayload(
+        activePersona.id,
+        inspectBranch,
+        authMode,
+        wsTicket.signal,
+      );
+      if (status === 401 && !wsTicket.signal.aborted) {
+        handleSessionExpired();
+        return;
+      }
       const current = latestIdentityRef.current;
       if (
         fetchManager.canCommit({
@@ -191,6 +318,9 @@ export function OdinShell() {
         })
       ) {
         setWorkspace(json);
+        if (json?.org_chart) {
+          setOrgChart(json.org_chart);
+        }
       } else if (
         !wsTicket.signal.aborted &&
         fetchManager.getLatestSeq("workspace") === wsTicket.seq
@@ -208,13 +338,33 @@ export function OdinShell() {
       fetchManager.abortChannel("health");
       fetchManager.abortChannel("workspace");
     };
-  }, [fetchManager, personaId, inspectBranch]);
+  }, [
+    authChecked,
+    authenticated,
+    authMode,
+    fetchManager,
+    activePersona.id,
+    inspectBranch,
+    handleSessionExpired,
+  ]);
 
   useEffect(() => {
+    if (!authChecked || !authenticated) return;
+
     const ticket = fetchManager.startChannelFetch("hitl");
 
     async function hydrateHitl() {
-      const json = await fetchHitlPayload(personaId, hitlStatusFilter, ticket.signal);
+      setApprovalsLoading(true);
+      const { status, data: json } = await fetchHitlPayload(
+        activePersona.id,
+        hitlStatusFilter,
+        authMode,
+        ticket.signal,
+      );
+      if (status === 401 && !ticket.signal.aborted) {
+        handleSessionExpired();
+        return;
+      }
       const current = latestIdentityRef.current;
       if (
         fetchManager.canCommit({
@@ -240,18 +390,34 @@ export function OdinShell() {
     return () => {
       fetchManager.abortChannel("hitl");
     };
-  }, [fetchManager, personaId, hitlStatusFilter]);
+  }, [
+    authChecked,
+    authenticated,
+    authMode,
+    fetchManager,
+    activePersona.id,
+    hitlStatusFilter,
+    handleSessionExpired,
+  ]);
 
   useEffect(() => {
+    if (!authChecked || !authenticated) return;
+
     const ticket = fetchManager.startChannelFetch("audit");
 
     async function hydrateAudit() {
-      const json = await fetchAuditPayload(
-        personaId,
+      setAuditLoading(true);
+      const { status, data: json } = await fetchAuditPayload(
+        activePersona.id,
         auditEventTypeFilter,
         auditVerdictFilter,
+        authMode,
         ticket.signal,
       );
+      if (status === 401 && !ticket.signal.aborted) {
+        handleSessionExpired();
+        return;
+      }
       const current = latestIdentityRef.current;
       if (
         fetchManager.canCommit({
@@ -277,7 +443,16 @@ export function OdinShell() {
     return () => {
       fetchManager.abortChannel("audit");
     };
-  }, [fetchManager, personaId, auditEventTypeFilter, auditVerdictFilter]);
+  }, [
+    authChecked,
+    authenticated,
+    authMode,
+    fetchManager,
+    activePersona.id,
+    auditEventTypeFilter,
+    auditVerdictFilter,
+    handleSessionExpired,
+  ]);
 
   const refreshHealth = useCallback(async () => {
     const ticket: ChannelFetchTicket = fetchManager.startChannelFetch("health");
@@ -293,9 +468,19 @@ export function OdinShell() {
 
   const refreshWorkspace = useCallback(
     async (targetPersonaId: PersonaId, branchId: string) => {
+      if (!authenticated) return;
       const ticket: ChannelFetchTicket = fetchManager.startChannelFetch("workspace");
       setWorkspaceLoading(true);
-      const json = await fetchWorkspacePayload(targetPersonaId, branchId, ticket.signal);
+      const { status, data: json } = await fetchWorkspacePayload(
+        targetPersonaId,
+        branchId,
+        authMode,
+        ticket.signal,
+      );
+      if (status === 401 && !ticket.signal.aborted) {
+        handleSessionExpired();
+        return;
+      }
       const current = latestIdentityRef.current;
       if (
         fetchManager.canCommit({
@@ -311,6 +496,7 @@ export function OdinShell() {
         })
       ) {
         setWorkspace(json);
+        if (json?.org_chart) setOrgChart(json.org_chart);
       } else if (!ticket.signal.aborted && fetchManager.getLatestSeq("workspace") === ticket.seq) {
         setWorkspace(null);
       }
@@ -318,14 +504,24 @@ export function OdinShell() {
         setWorkspaceLoading(false);
       }
     },
-    [fetchManager],
+    [authenticated, authMode, fetchManager, handleSessionExpired],
   );
 
   const refreshHitl = useCallback(
     async (targetPersonaId: PersonaId, statusFilter: string) => {
+      if (!authenticated) return;
       const ticket: ChannelFetchTicket = fetchManager.startChannelFetch("hitl");
       setApprovalsLoading(true);
-      const json = await fetchHitlPayload(targetPersonaId, statusFilter, ticket.signal);
+      const { status, data: json } = await fetchHitlPayload(
+        targetPersonaId,
+        statusFilter,
+        authMode,
+        ticket.signal,
+      );
+      if (status === 401 && !ticket.signal.aborted) {
+        handleSessionExpired();
+        return;
+      }
       const current = latestIdentityRef.current;
       if (
         fetchManager.canCommit({
@@ -346,14 +542,25 @@ export function OdinShell() {
         setApprovalsLoading(false);
       }
     },
-    [fetchManager],
+    [authenticated, authMode, fetchManager, handleSessionExpired],
   );
 
   const refreshAudit = useCallback(
     async (targetPersonaId: PersonaId, eventType: string, verdict: string) => {
+      if (!authenticated) return;
       const ticket: ChannelFetchTicket = fetchManager.startChannelFetch("audit");
       setAuditLoading(true);
-      const json = await fetchAuditPayload(targetPersonaId, eventType, verdict, ticket.signal);
+      const { status, data: json } = await fetchAuditPayload(
+        targetPersonaId,
+        eventType,
+        verdict,
+        authMode,
+        ticket.signal,
+      );
+      if (status === 401 && !ticket.signal.aborted) {
+        handleSessionExpired();
+        return;
+      }
       const current = latestIdentityRef.current;
       if (
         fetchManager.canCommit({
@@ -374,16 +581,18 @@ export function OdinShell() {
         setAuditLoading(false);
       }
     },
-    [fetchManager],
+    [authenticated, authMode, fetchManager, handleSessionExpired],
   );
 
   const syncAll = useCallback(() => {
     const current = latestIdentityRef.current;
     void refreshHealth();
+    if (!authenticated) return;
     void refreshWorkspace(current.personaId, current.inspectBranch);
     void refreshHitl(current.personaId, hitlStatusFilter);
     void refreshAudit(current.personaId, auditEventTypeFilter, auditVerdictFilter);
   }, [
+    authenticated,
     refreshHealth,
     refreshWorkspace,
     refreshHitl,
@@ -393,11 +602,65 @@ export function OdinShell() {
     auditVerdictFilter,
   ]);
 
+  const handleAuthenticated = (session: AuthSessionResponse) => {
+    if (!session.user) return;
+    clearAllScopedClientState();
+    setAuthUser(session.user);
+    setOrgChart(session.org_chart ?? null);
+    setAuthMode("oidc_session");
+    setAuthenticated(true);
+    setShowSignInModal(false);
+    setPersonaId(session.user.sub);
+    setInspectBranch(session.user.branch_id);
+    setWorkspaceLoading(true);
+    setApprovalsLoading(true);
+    setAuditLoading(true);
+    latestIdentityRef.current = {
+      personaId: session.user.sub,
+      tenantId: session.user.tenant_id,
+      inspectBranch: session.user.branch_id,
+    };
+  };
+
+  const handleLogout = async () => {
+    clearAllScopedClientState();
+    try {
+      await fetch("/api/odin/auth/logout", { method: "POST", cache: "no-store" });
+    } catch {
+      // Clear client state even if offline
+    }
+    setAuthenticated(false);
+    setAuthUser(null);
+    setOrgChart(null);
+    setShowSignInModal(true);
+  };
+
+  const handleUseDevHarness = () => {
+    if (!devHarnessEnabled) return;
+    clearAllScopedClientState();
+    const first = PHASE1_PERSONAS[0]!;
+    setAuthUser(null);
+    setOrgChart(null);
+    setAuthMode("dev_harness");
+    setAuthenticated(true);
+    setShowSignInModal(false);
+    setPersonaId(first.id);
+    setInspectBranch(first.defaultInspectBranch);
+    setWorkspaceLoading(true);
+    setApprovalsLoading(true);
+    setAuditLoading(true);
+    latestIdentityRef.current = {
+      personaId: first.id,
+      tenantId: first.principal.tenant_id,
+      inspectBranch: first.defaultInspectBranch,
+    };
+  };
+
   const handleSelectPersona = (nextId: PersonaId) => {
+    if (!devHarnessEnabled) return;
     const nextPreset = resolvePersonaPreset(nextId) ?? PHASE1_PERSONAS[0]!;
 
-    // Invariants 1 & 2: Abort all in-flight fetches & synchronously wipe prior tenant/tier state
-    fetchManager.beginScopeReset(["health", "workspace", "hitl", "audit"]);
+    clearAllScopedClientState();
     latestIdentityRef.current = {
       personaId: nextId,
       tenantId: nextPreset.principal.tenant_id,
@@ -406,16 +669,9 @@ export function OdinShell() {
 
     setPersonaId(nextId);
     setInspectBranch(nextPreset.defaultInspectBranch);
-    setWorkspace(null);
     setWorkspaceLoading(true);
-    setApprovalsResponse(null);
     setApprovalsLoading(true);
-    setAuditData(null);
     setAuditLoading(true);
-    setLastQueryResult(null);
-    setLastIngestResult(null);
-    setShadowDiff(null);
-    setShadowSourceLabel(null);
   };
 
   const handleChangeInspectBranch = (nextBranch: string) => {
@@ -508,10 +764,10 @@ export function OdinShell() {
     void refreshAudit(current.personaId, auditEventTypeFilter, auditVerdictFilter);
   };
 
-  // Invariant 3: Render-time Principal Binding verification
-  const safeWorkspace = selectSafePayload(workspace, activePersona, inspectBranch);
-  const safeApprovalsResponse = selectSafePayload(approvalsResponse, activePersona);
-  const safeAuditData = selectSafePayload(auditData, activePersona);
+  // Render-time Principal Binding verification (never renders prior tenant/principal payload)
+  const safeWorkspace = authenticated ? selectSafePayload(workspace, activePersona, inspectBranch) : null;
+  const safeApprovalsResponse = authenticated ? selectSafePayload(approvalsResponse, activePersona) : null;
+  const safeAuditData = authenticated ? selectSafePayload(auditData, activePersona) : null;
   const tenantShadowMode = safeWorkspace ? safeWorkspace.tenant_shadow_mode : null;
   const agentDetail = health?.services?.agent_core?.detail;
   const llmTelemetry: LlmTelemetry | null =
@@ -526,80 +782,109 @@ export function OdinShell() {
         }
       : null;
 
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-slate-200">
+        <div className="odin-glass rounded-2xl px-6 py-4 font-mono text-xs">
+          Verifying O.D.I.N. OIDC Session Boundary...
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen text-slate-100">
-      <PersonaAuthBar
-        activePersona={activePersona}
-        onSelectPersona={handleSelectPersona}
-        tenantShadowMode={tenantShadowMode}
-        health={health}
-        healthLoading={healthLoading}
-        onRefreshAll={syncAll}
-        drawerOpen={drawerOpen}
-        onToggleDrawer={() => setDrawerOpen((v) => !v)}
-      />
+      {(!authenticated || showSignInModal) && (
+        <SignInModal
+          devHarnessEnabled={devHarnessEnabled}
+          onAuthenticated={handleAuthenticated}
+          onUseDevHarness={devHarnessEnabled ? handleUseDevHarness : undefined}
+        />
+      )}
 
-      <main className="mx-auto max-w-[1680px] p-4 sm:p-6">
-        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
-          <div
-            className={
-              drawerOpen
-                ? drawerExpanded
-                  ? "lg:col-span-5 xl:col-span-5"
-                  : "lg:col-span-7 xl:col-span-7"
-                : "lg:col-span-12"
-            }
-          >
-            <HostErpWorkspace
-              activePersona={activePersona}
-              inspectBranch={inspectBranch}
-              onChangeInspectBranch={handleChangeInspectBranch}
-              workspace={safeWorkspace}
-              loading={workspaceLoading}
-              maskedToolsOverride={lastQueryResult?.security_flags?.masked_tools ?? null}
-            />
-          </div>
-
-          <SidecarDrawer
-            open={drawerOpen}
-            expanded={drawerExpanded}
-            onToggleExpand={() => setDrawerExpanded((v) => !v)}
-            activeTab={activeTab}
-            onChangeTab={setActiveTab}
+      {authenticated && (
+        <>
+          <PersonaAuthBar
             activePersona={activePersona}
+            authMode={authMode}
+            devHarnessEnabled={devHarnessEnabled}
+            authUser={authUser}
+            orgChart={orgChart}
+            onSelectPersona={handleSelectPersona}
+            onLogout={() => void handleLogout()}
+            onOpenSignIn={() => setShowSignInModal(true)}
             tenantShadowMode={tenantShadowMode}
-            llmTelemetry={llmTelemetry}
-            lastQueryResult={lastQueryResult}
-            lastIngestResult={lastIngestResult}
-            shadowDiff={shadowDiff}
-            shadowSourceLabel={shadowSourceLabel}
-            approvals={safeApprovalsResponse ? safeApprovalsResponse.approvals : null}
-            approvalsLoading={approvalsLoading}
-            hitlStatusFilter={hitlStatusFilter}
-            onChangeHitlStatusFilter={handleChangeHitlStatusFilter}
-            auditData={safeAuditData}
-            auditLoading={auditLoading}
-            auditEventTypeFilter={auditEventTypeFilter}
-            auditVerdictFilter={auditVerdictFilter}
-            onChangeAuditEventTypeFilter={handleChangeAuditEventTypeFilter}
-            onChangeAuditVerdictFilter={handleChangeAuditVerdictFilter}
-            onQueryCompleted={handleQueryCompleted}
-            onIngestCompleted={handleIngestCompleted}
-            onRollbackCompleted={handleRollbackCompleted}
-            onShadowModeChanged={handleShadowModeChanged}
-            onRefreshHitl={() => void refreshHitl(personaId, hitlStatusFilter)}
-            onHitlResumed={handleHitlResumed}
-            onInspectDiff={(diff, label) => {
-              setShadowDiff(diff);
-              setShadowSourceLabel(label);
-              setActiveTab("shadow");
-            }}
-            onRefreshAudit={() =>
-              void refreshAudit(personaId, auditEventTypeFilter, auditVerdictFilter)
-            }
+            health={health}
+            healthLoading={healthLoading}
+            onRefreshAll={syncAll}
+            drawerOpen={drawerOpen}
+            onToggleDrawer={() => setDrawerOpen((v) => !v)}
           />
-        </div>
-      </main>
+
+          <main className="mx-auto max-w-[1680px] p-4 sm:p-6">
+            <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
+              <div
+                className={
+                  drawerOpen
+                    ? drawerExpanded
+                      ? "lg:col-span-5 xl:col-span-5"
+                      : "lg:col-span-7 xl:col-span-7"
+                    : "lg:col-span-12"
+                }
+              >
+                <HostErpWorkspace
+                  activePersona={activePersona}
+                  orgChart={orgChart}
+                  inspectBranch={inspectBranch}
+                  onChangeInspectBranch={handleChangeInspectBranch}
+                  workspace={safeWorkspace}
+                  loading={workspaceLoading}
+                  maskedToolsOverride={lastQueryResult?.security_flags?.masked_tools ?? null}
+                />
+              </div>
+
+              <SidecarDrawer
+                open={drawerOpen}
+                expanded={drawerExpanded}
+                onToggleExpand={() => setDrawerExpanded((v) => !v)}
+                activeTab={activeTab}
+                onChangeTab={setActiveTab}
+                activePersona={activePersona}
+                tenantShadowMode={tenantShadowMode}
+                llmTelemetry={llmTelemetry}
+                lastQueryResult={lastQueryResult}
+                lastIngestResult={lastIngestResult}
+                shadowDiff={shadowDiff}
+                shadowSourceLabel={shadowSourceLabel}
+                approvals={safeApprovalsResponse ? safeApprovalsResponse.approvals : null}
+                approvalsLoading={approvalsLoading}
+                hitlStatusFilter={hitlStatusFilter}
+                onChangeHitlStatusFilter={handleChangeHitlStatusFilter}
+                auditData={safeAuditData}
+                auditLoading={auditLoading}
+                auditEventTypeFilter={auditEventTypeFilter}
+                auditVerdictFilter={auditVerdictFilter}
+                onChangeAuditEventTypeFilter={handleChangeAuditEventTypeFilter}
+                onChangeAuditVerdictFilter={handleChangeAuditVerdictFilter}
+                onQueryCompleted={handleQueryCompleted}
+                onIngestCompleted={handleIngestCompleted}
+                onRollbackCompleted={handleRollbackCompleted}
+                onShadowModeChanged={handleShadowModeChanged}
+                onRefreshHitl={() => void refreshHitl(activePersona.id, hitlStatusFilter)}
+                onHitlResumed={handleHitlResumed}
+                onInspectDiff={(diff, label) => {
+                  setShadowDiff(diff);
+                  setShadowSourceLabel(label);
+                  setActiveTab("shadow");
+                }}
+                onRefreshAudit={() =>
+                  void refreshAudit(activePersona.id, auditEventTypeFilter, auditVerdictFilter)
+                }
+              />
+            </div>
+          </main>
+        </>
+      )}
     </div>
   );
 }

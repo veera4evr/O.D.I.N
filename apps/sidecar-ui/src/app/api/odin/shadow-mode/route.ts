@@ -1,9 +1,9 @@
 import { getBackendServiceUrls } from "@/lib/server/backend-config";
 import {
+  authenticateBffRequest,
   fetchUpstreamJson,
   noStoreJson,
   parseJsonRequestBody,
-  resolvePrincipalFromBody,
 } from "@/lib/server/odin-proxy";
 
 export const dynamic = "force-dynamic";
@@ -12,8 +12,8 @@ export async function POST(request: Request): Promise<Response> {
   const parsed = await parseJsonRequestBody(request);
   if (!parsed.ok) return parsed.response;
 
-  const resolved = resolvePrincipalFromBody(parsed.data, "principal");
-  if (!resolved.ok) return resolved.response;
+  const auth = await authenticateBffRequest(request, parsed.data, { fieldName: "principal" });
+  if (!auth.ok) return auth.response;
 
   if (typeof parsed.data.shadow_mode !== "boolean") {
     return noStoreJson(
@@ -28,15 +28,17 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const tenantId =
-    typeof parsed.data.tenant_id === "string"
-      ? parsed.data.tenant_id.trim()
-      : resolved.principal.tenant_id;
+    auth.authMode !== "dev_harness"
+      ? auth.principal.tenant_id
+      : typeof parsed.data.tenant_id === "string" && parsed.data.tenant_id.trim()
+        ? parsed.data.tenant_id.trim()
+        : auth.principal.tenant_id;
 
   const { policyEngineUrl } = getBackendServiceUrls();
   const upstream = await fetchUpstreamJson(`${policyEngineUrl}/v1/shadow-mode`, {
     method: "POST",
     body: {
-      principal: resolved.principal,
+      principal: auth.principal,
       tenant_id: tenantId,
       shadow_mode: parsed.data.shadow_mode,
     },

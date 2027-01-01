@@ -20,14 +20,23 @@ export interface PolicyEngineRuntimeConfig {
   readonly ttlSeconds: number;
   readonly keyId: string;
   readonly publicKeyPem: string;
+  readonly oidcIssuer: string;
+  readonly oidcAudience: string;
+  readonly oidcTtlSeconds: number;
+  readonly oidcKeyId: string;
+  readonly oidcPublicKeyPem: string;
+  readonly oidcJwksUrl: string | null;
   readonly databaseAppUrl: string;
   readonly shadowModeDefault: boolean;
+  readonly requireRegisteredPrincipal: boolean;
 }
 
 export interface PolicyEngineSigningBundle {
   readonly config: PolicyEngineRuntimeConfig;
   readonly privateKey: KeyObject;
   readonly publicKey: KeyObject;
+  readonly oidcPrivateKey: KeyObject;
+  readonly oidcPublicKey: KeyObject;
 }
 
 export function computeEd25519Kid(publicKey: KeyObject | string): string {
@@ -165,6 +174,68 @@ export function loadPolicyEngineBundle(options?: {
     throw new Error(`FAIL_CLOSED: ODIN_OBO_KEY_ID mismatch (expected ${computedKid}, got ${keyId})`);
   }
 
+  // Strictly load separate local OIDC IdP Ed25519 signing keys from services/policy-engine/.env ONLY.
+  const oidcPrivatePem = policyEnv.ODIN_OIDC_PRIVATE_KEY_PEM?.trim() ?? "";
+  const oidcPublicPemRaw = policyEnv.ODIN_OIDC_PUBLIC_KEY_PEM?.trim() ?? "";
+  const oidcKeyId = policyEnv.ODIN_OIDC_KEY_ID?.trim() ?? "";
+
+  if (!oidcPrivatePem.includes("BEGIN PRIVATE KEY")) {
+    throw new Error("FAIL_CLOSED: ODIN_OIDC_PRIVATE_KEY_PEM missing or invalid in services/policy-engine/.env");
+  }
+  if (!oidcPublicPemRaw.includes("BEGIN PUBLIC KEY")) {
+    throw new Error("FAIL_CLOSED: ODIN_OIDC_PUBLIC_KEY_PEM missing or invalid in services/policy-engine/.env");
+  }
+  if (!/^[0-9a-f]{64}$/.test(oidcKeyId)) {
+    throw new Error("FAIL_CLOSED: ODIN_OIDC_KEY_ID missing or invalid SHA-256 hex in services/policy-engine/.env");
+  }
+
+  const oidcPrivateKey = createPrivateKey(oidcPrivatePem);
+  if (oidcPrivateKey.asymmetricKeyType !== "ed25519") {
+    throw new Error(`FAIL_CLOSED: ODIN_OIDC_PRIVATE_KEY_PEM must be Ed25519 (got ${String(oidcPrivateKey.asymmetricKeyType)})`);
+  }
+  const oidcPublicKey = createPublicKey(oidcPublicPemRaw);
+  if (oidcPublicKey.asymmetricKeyType !== "ed25519") {
+    throw new Error(`FAIL_CLOSED: ODIN_OIDC_PUBLIC_KEY_PEM must be Ed25519 (got ${String(oidcPublicKey.asymmetricKeyType)})`);
+  }
+  const derivedOidcDer = createPublicKey(oidcPrivateKey).export({ type: "spki", format: "der" });
+  const configuredOidcDer = oidcPublicKey.export({ type: "spki", format: "der" });
+  if (!derivedOidcDer.equals(configuredOidcDer)) {
+    throw new Error("FAIL_CLOSED: ODIN_OIDC_PRIVATE_KEY_PEM does not match ODIN_OIDC_PUBLIC_KEY_PEM");
+  }
+  const computedOidcKid = computeEd25519Kid(oidcPublicKey);
+  if (computedOidcKid !== oidcKeyId) {
+    throw new Error(`FAIL_CLOSED: ODIN_OIDC_KEY_ID mismatch (expected ${computedOidcKid}, got ${oidcKeyId})`);
+  }
+  if (oidcKeyId === keyId) {
+    throw new Error("SECURITY_VIOLATION: ODIN_OIDC_KEY_ID must not reuse ODIN_OBO_KEY_ID");
+  }
+
+  const normalizedOidcPublicPem = `${oidcPublicKey
+    .export({ type: "spki", format: "pem" })
+    .toString()
+    .replace(/\r\n/g, "\n")
+    .trimEnd()}\n`;
+  const oidcIssuer =
+    process.env.ODIN_OIDC_ISSUER?.trim() ||
+    policyEnv.ODIN_OIDC_ISSUER?.trim() ||
+    rootEnv.ODIN_OIDC_ISSUER?.trim() ||
+    "http://127.0.0.1:4001/v1/auth";
+  const oidcAudience =
+    process.env.ODIN_OIDC_AUDIENCE?.trim() ||
+    policyEnv.ODIN_OIDC_AUDIENCE?.trim() ||
+    rootEnv.ODIN_OIDC_AUDIENCE?.trim() ||
+    "odin-sidecar-ui";
+  const rawOidcTtl = Number(
+    process.env.ODIN_OIDC_TTL_SECONDS?.trim() || policyEnv.ODIN_OIDC_TTL_SECONDS?.trim() || "3600",
+  );
+  const oidcTtlSeconds = Number.isInteger(rawOidcTtl) && rawOidcTtl >= 60 && rawOidcTtl <= 86400 ? rawOidcTtl : 3600;
+  const oidcJwksUrlRaw =
+    process.env.ODIN_OIDC_JWKS_URL?.trim() ||
+    policyEnv.ODIN_OIDC_JWKS_URL?.trim() ||
+    rootEnv.ODIN_OIDC_JWKS_URL?.trim() ||
+    "";
+  const oidcJwksUrl = oidcJwksUrlRaw.length > 0 ? oidcJwksUrlRaw : null;
+
   const normalizedPublicPem = `${publicKey
     .export({ type: "spki", format: "pem" })
     .toString()
@@ -185,6 +256,8 @@ export function loadPolicyEngineBundle(options?: {
   // Fail-closed Shadow Mode boot: anything other than explicit "false" defaults strictly to true.
   const rawShadowDefault = process.env.ODIN_SHADOW_MODE_DEFAULT ?? rootEnv.ODIN_SHADOW_MODE_DEFAULT;
   const shadowModeDefault = rawShadowDefault === "false" ? false : true;
+  const requireRegisteredPrincipal =
+    (process.env.ODIN_REQUIRE_REGISTERED_PRINCIPAL ?? rootEnv.ODIN_REQUIRE_REGISTERED_PRINCIPAL) === "true";
 
   const urlDefaults = parseHostAndPortFromUrl(process.env.POLICY_ENGINE_URL ?? rootEnv.POLICY_ENGINE_URL);
   const host = (process.env.POLICY_ENGINE_HOST ?? urlDefaults.host ?? "127.0.0.1").trim() || "127.0.0.1";
@@ -201,10 +274,19 @@ export function loadPolicyEngineBundle(options?: {
       ttlSeconds,
       keyId,
       publicKeyPem: normalizedPublicPem,
+      oidcIssuer,
+      oidcAudience,
+      oidcTtlSeconds,
+      oidcKeyId,
+      oidcPublicKeyPem: normalizedOidcPublicPem,
+      oidcJwksUrl,
       databaseAppUrl,
       shadowModeDefault,
+      requireRegisteredPrincipal,
     },
     privateKey,
     publicKey,
+    oidcPrivateKey,
+    oidcPublicKey,
   };
 }

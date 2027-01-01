@@ -3,6 +3,8 @@ export type ActorTier = 0 | 1 | 2 | 3;
 export type RiskClass = 0 | 1 | 2;
 export type DataClassification = "operational" | "branch_confidential" | "hq_restricted";
 export type BranchScope = "single_branch" | "cross_branch";
+export type Sector = "retail" | "healthcare";
+export type ToolSector = "retail" | "healthcare" | "shared";
 
 export type KnownToolName =
   | "erp.inventory.lookup"
@@ -12,13 +14,18 @@ export type KnownToolName =
   | "erp.inventory.adjust_stock"
   | "erp.inventory.rollback_adjustment"
   | "erp.pricing.override"
-  | "erp.inventory.transfer_interbranch";
+  | "erp.inventory.transfer_interbranch"
+  | "health.supplies.lookup"
+  | "health.metrics.summary"
+  | "health.supplies.adjust_stock"
+  | "health.formulary.transfer";
 
 export interface OboTokenClaims {
   iss: string;
   aud: string;
   sub: string;
   tenant_id: string;
+  sector?: Sector;
   tier: Tier;
   branch_id: string;
   authorized_branches?: string[];
@@ -42,6 +49,9 @@ export type PolicyReasonCode =
   | "DENY_TIER_INSUFFICIENT"
   | "DENY_TOOL_NOT_ALLOWED"
   | "DENY_UNKNOWN_TOOL"
+  | "DENY_SECTOR_MISMATCH"
+  | "DENY_PRINCIPAL_MISMATCH"
+  | "DENY_INACTIVE_ENTITY"
   | "DENY_RISK_CLASS_EXCEEDED"
   | "DENY_SHADOW_OVERRIDE_FORBIDDEN"
   | "DENY_INVALID_TOKEN"
@@ -80,6 +90,7 @@ export interface PolicyDecision {
   principal: PolicyPrincipal;
   requested_action: PolicyRequestedAction;
   effective_scope: PolicyEffectiveScope | null;
+  tenant_sector?: Sector | null;
   obo_token_jti: string | null;
   hitl_required: boolean;
 }
@@ -87,6 +98,7 @@ export interface PolicyDecision {
 export interface ToolManifest {
   tool_name: string;
   version: string;
+  sector: ToolSector;
   risk_class: RiskClass;
   min_tier: Tier;
   classification: DataClassification;
@@ -148,7 +160,8 @@ export type AuditEventType =
   | "CLASS1_ROLLBACK"
   | "HITL_SUBMITTED"
   | "HITL_DECISION"
-  | "SECURITY_VIOLATION";
+  | "SECURITY_VIOLATION"
+  | "AUTH_EVENT";
 
 export type AuditVerdict = "ALLOW" | "DENY" | "PENDING_HITL" | "SHADOW" | "ROLLED_BACK" | "ERROR";
 

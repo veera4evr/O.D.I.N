@@ -35,6 +35,9 @@
     "tenant_id": {
       "$ref": "common.schema.json#/$defs/tenant_id"
     },
+    "sector": {
+      "$ref": "common.schema.json#/$defs/sector"
+    },
     "tier": {
       "$ref": "common.schema.json#/$defs/tier"
     },

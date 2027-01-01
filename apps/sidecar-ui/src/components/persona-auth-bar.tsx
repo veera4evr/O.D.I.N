@@ -1,12 +1,35 @@
 "use client";
 
-import { Activity, Eye, PanelRightClose, PanelRightOpen, RefreshCw, ShieldCheck, ShieldOff } from "lucide-react";
+import {
+  Activity,
+  Building2,
+  Eye,
+  LogIn,
+  LogOut,
+  PanelRightClose,
+  PanelRightOpen,
+  RefreshCw,
+  ShieldCheck,
+  ShieldOff,
+} from "lucide-react";
 import { PHASE1_PERSONAS } from "@/lib/personas";
-import type { PersonaId, PersonaPreset, ServicesHealthResponse } from "@/lib/types";
+import type {
+  AuthSessionUser,
+  OrgChartResolution,
+  PersonaId,
+  PersonaPreset,
+  ServicesHealthResponse,
+} from "@/lib/types";
 
 interface PersonaAuthBarProps {
   readonly activePersona: PersonaPreset;
-  readonly onSelectPersona: (id: PersonaId) => void;
+  readonly authMode: "oidc_session" | "dev_harness";
+  readonly devHarnessEnabled: boolean;
+  readonly authUser: AuthSessionUser | null;
+  readonly orgChart: OrgChartResolution | null;
+  readonly onSelectPersona?: (id: PersonaId) => void;
+  readonly onLogout: () => void;
+  readonly onOpenSignIn: () => void;
   readonly tenantShadowMode: boolean | null;
   readonly health: ServicesHealthResponse | null;
   readonly healthLoading: boolean;
@@ -17,7 +40,13 @@ interface PersonaAuthBarProps {
 
 export function PersonaAuthBar({
   activePersona,
+  authMode,
+  devHarnessEnabled,
+  authUser,
+  orgChart,
   onSelectPersona,
+  onLogout,
+  onOpenSignIn,
   tenantShadowMode,
   health,
   healthLoading,
@@ -49,9 +78,21 @@ export function PersonaAuthBar({
               <div>
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-bold tracking-wide text-white">O.D.I.N.</span>
-                  <span className="rounded-md border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider text-amber-200 uppercase">
-                    Phase 1 Dev Identity Harness
-                  </span>
+                  {authMode === "oidc_session" ? (
+                    <span
+                      data-testid="auth-mode-badge"
+                      className="rounded-md border border-emerald-400/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider text-emerald-200 uppercase"
+                    >
+                      OIDC Ed25519 Session
+                    </span>
+                  ) : (
+                    <span
+                      data-testid="auth-mode-badge"
+                      className="rounded-md border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider text-amber-200 uppercase"
+                    >
+                      Dev Identity Harness (Opt-In)
+                    </span>
+                  )}
                 </div>
                 <p className="text-[11px] text-slate-400">
                   Zero-Trust BFF Proxy · Ed25519 OBO + PostgreSQL FORCE RLS enforced strictly server-side
@@ -140,42 +181,87 @@ export function PersonaAuthBar({
                 </>
               )}
             </button>
+
+            {authMode === "oidc_session" ? (
+              <button
+                type="button"
+                onClick={onLogout}
+                data-testid="logout-btn"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-100 transition hover:bg-rose-500/20"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign Out
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenSignIn}
+                data-testid="open-signin-btn"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                Sign In (OIDC)
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Persona Switcher Strip */}
+        {/* Dynamic Org-Chart Claim & Optional Dev Switcher */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] pt-2.5">
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Phase 1 Dev Identity Switcher">
-            {PHASE1_PERSONAS.map((preset) => {
-              const isSelected = preset.id === activePersona.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => onSelectPersona(preset.id)}
-                  data-testid={`persona-${preset.id}`}
-                  className={`rounded-lg border px-2.5 py-1.5 text-left transition ${
-                    isSelected
-                      ? "border-cyan-400/60 bg-cyan-500/20 text-white shadow-[0_0_22px_-8px_rgba(34,211,238,0.75)]"
-                      : "border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/25 hover:bg-white/[0.07]"
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5 text-xs font-semibold">
-                    <span>{preset.shortLabel}</span>
-                    {preset.principal.tenant_id === "tenant_canary_02" && (
-                      <span className="rounded bg-amber-500/20 px-1 py-0.2 font-mono text-[9px] text-amber-200">
-                        CANARY
-                      </span>
-                    )}
-                  </div>
-                  <div className="font-mono text-[10px] text-slate-400">{preset.principal.sub}</div>
-                </button>
-              );
-            })}
-          </div>
+          {devHarnessEnabled && authMode === "dev_harness" && onSelectPersona ? (
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Opt-In Dev Identity Switcher">
+              {PHASE1_PERSONAS.map((preset) => {
+                const isSelected = preset.id === activePersona.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => onSelectPersona(preset.id)}
+                    data-testid={`persona-${preset.id}`}
+                    className={`rounded-lg border px-2.5 py-1.5 text-left transition ${
+                      isSelected
+                        ? "border-cyan-400/60 bg-cyan-500/20 text-white shadow-[0_0_22px_-8px_rgba(34,211,238,0.75)]"
+                        : "border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/25 hover:bg-white/[0.07]"
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 text-xs font-semibold">
+                      <span>{preset.shortLabel}</span>
+                      {preset.principal.tenant_id === "tenant_canary_02" && (
+                        <span className="rounded bg-amber-500/20 px-1 py-0.2 font-mono text-[9px] text-amber-200">
+                          CANARY
+                        </span>
+                      )}
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-400">{preset.principal.sub}</div>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div
+              data-testid="org-chart-hierarchy-badge"
+              className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-300"
+            >
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-white">
+                <Building2 className="h-3.5 w-3.5 text-cyan-300" />
+                {orgChart?.tenant.display_name ?? activePersona.principal.tenant_id}
+              </span>
+              <span className="rounded-md border border-indigo-400/35 bg-indigo-500/15 px-2 py-1 text-[10px] font-semibold text-indigo-200 uppercase">
+                Sector: {orgChart?.tenant.sector ?? activePersona.sector ?? "retail"}
+              </span>
+              <span className="text-slate-300">
+                {authUser ? `${authUser.display_name} · ${authUser.role_title}` : activePersona.roleTitle}
+              </span>
+              {orgChart?.units && orgChart.units.length > 0 && (
+                <span className="text-[10px] text-slate-400">
+                  ({orgChart.units.length} active org unit{orgChart.units.length === 1 ? "" : "s"})
+                </span>
+              )}
+            </div>
+          )}
 
           <div className="odin-glass-subtle flex flex-wrap items-center gap-2 rounded-lg px-3 py-1.5 font-mono text-[11px] text-slate-300">
-            <span className="text-slate-400">ACTIVE CLAIM:</span>
+            <span className="text-slate-400">VERIFIED SCOPE:</span>
             <span className="text-cyan-200">{activePersona.principal.tenant_id}</span>
             <span className="text-slate-600">/</span>
             <span className="text-emerald-200">{activePersona.principal.branch_id}</span>

@@ -119,6 +119,52 @@ class TransferInterbranchArgs(_StrictArgsModel):
         return self
 
 
+class HealthSuppliesLookupArgs(_StrictArgsModel):
+    supply_code: SkuStr | None = None
+    category: Literal["medication", "consumable", "diagnostic"] | None = None
+    controlled_only: StrictBool | None = None
+    limit: Annotated[StrictInt, Field(ge=1, le=100)] | None = None
+
+
+class HealthMetricsSummaryArgs(_StrictArgsModel):
+    from_date: date | None = None
+    to_date: date | None = None
+    limit: Annotated[StrictInt, Field(ge=1, le=90)] | None = None
+
+
+class HealthSupplyAdjustUploadArgs(_StrictArgsModel):
+    action: Literal["adjust"] = "adjust"
+    supply_code: SkuStr
+    delta: Annotated[StrictInt, Field(ge=-500, le=500)]
+    reason: ReasonStr
+
+    @model_validator(mode="after")
+    def _validate_non_zero(self) -> HealthSupplyAdjustUploadArgs:
+        if self.delta == 0:
+            raise ValueError("delta cannot be 0")
+        return self
+
+
+class HealthSupplyAdjustRollbackArgs(_StrictArgsModel):
+    action: Literal["rollback"]
+    target_idempotency_key: IdempotencyStr
+    reason: ReasonStr
+
+
+class HealthFormularyTransferArgs(_StrictArgsModel):
+    supply_code: SkuStr
+    from_unit_id: TenantOrBranchId
+    to_unit_id: TenantOrBranchId
+    quantity: Annotated[StrictInt, Field(ge=1, le=10_000)]
+    reason: ReasonStr
+
+    @model_validator(mode="after")
+    def _validate_distinct_units(self) -> HealthFormularyTransferArgs:
+        if self.from_unit_id == self.to_unit_id:
+            raise ValueError("to_unit_id must differ from from_unit_id")
+        return self
+
+
 _TOOL_ARG_VALIDATORS: dict[str, Any] = {
     "erp.inventory.lookup": InventoryLookupArgs,
     "erp.sales.summary": SalesSummaryArgs,
@@ -128,6 +174,10 @@ _TOOL_ARG_VALIDATORS: dict[str, Any] = {
     "erp.inventory.rollback_adjustment": RollbackAdjustmentArgs,
     "erp.pricing.override": PricingOverrideArgs,
     "erp.inventory.transfer_interbranch": TransferInterbranchArgs,
+    "health.supplies.lookup": HealthSuppliesLookupArgs,
+    "health.metrics.summary": HealthMetricsSummaryArgs,
+    "health.supplies.adjust_stock": HealthSupplyAdjustUploadArgs | HealthSupplyAdjustRollbackArgs,
+    "health.formulary.transfer": HealthFormularyTransferArgs,
 }
 
 
@@ -166,6 +216,11 @@ def validate_tool_arguments(tool_name: str, raw_args: dict[str, Any]) -> dict[st
                 validated = DocsIngestRollbackArgs.model_validate(raw_args)
             else:
                 validated = DocsIngestUploadArgs.model_validate(raw_args)
+        elif tool_name == "health.supplies.adjust_stock":
+            if raw_args.get("action") == "rollback":
+                validated = HealthSupplyAdjustRollbackArgs.model_validate(raw_args)
+            else:
+                validated = HealthSupplyAdjustUploadArgs.model_validate(raw_args)
         else:
             validated = validator.model_validate(raw_args)
     except Exception as exc:

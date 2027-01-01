@@ -39,6 +39,9 @@
         "DENY_TIER_INSUFFICIENT",
         "DENY_TOOL_NOT_ALLOWED",
         "DENY_UNKNOWN_TOOL",
+        "DENY_SECTOR_MISMATCH",
+        "DENY_PRINCIPAL_MISMATCH",
+        "DENY_INACTIVE_ENTITY",
         "DENY_RISK_CLASS_EXCEEDED",
         "DENY_SHADOW_OVERRIDE_FORBIDDEN",
         "DENY_INVALID_TOKEN",
@@ -140,6 +143,10 @@
           "type": "boolean"
         }
       }
+    },
+    "tenant_sector": {
+      "type": ["string", "null"],
+      "enum": ["retail", "healthcare", null]
     },
     "obo_token_jti": {
       "type": ["string", "null"],

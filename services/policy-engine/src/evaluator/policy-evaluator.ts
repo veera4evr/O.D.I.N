@@ -8,6 +8,7 @@ import {
   type PolicyReasonCode,
   type PolicyRequestedAction,
   type RiskClass,
+  type Sector,
   type Tier,
 } from "@odin/contracts";
 import {
@@ -138,6 +139,7 @@ function buildDenyDecision(params: {
   reason: string;
   principal: PolicyPrincipal;
   requestedAction: PolicyRequestedAction;
+  tenantSector?: Sector | null;
   nowIso: string;
 }): PolicyDecision {
   return assertValidDecision({
@@ -149,6 +151,7 @@ function buildDenyDecision(params: {
     principal: params.principal,
     requested_action: params.requestedAction,
     effective_scope: null,
+    tenant_sector: params.tenantSector ?? null,
     obo_token_jti: null,
     hitl_required: false,
   });
@@ -160,6 +163,7 @@ function buildAllowDecision(params: {
   principal: PolicyPrincipal;
   requestedAction: PolicyRequestedAction;
   effectiveScope: PolicyEffectiveScope;
+  tenantSector: Sector;
   hitlRequired: boolean;
   nowIso: string;
 }): PolicyDecision {
@@ -172,6 +176,7 @@ function buildAllowDecision(params: {
     principal: params.principal,
     requested_action: params.requestedAction,
     effective_scope: params.effectiveScope,
+    tenant_sector: params.tenantSector,
     obo_token_jti: randomUUID(),
     hitl_required: params.hitlRequired,
   });
@@ -212,6 +217,13 @@ function validatePrincipalContext(
       ok: false,
       reasonCode: "DENY_INVALID_CONTEXT",
       reason: `Unknown tenant '${principal.tenant_id}'.`,
+    };
+  }
+  if (tenant.is_active === false) {
+    return {
+      ok: false,
+      reasonCode: "DENY_INACTIVE_ENTITY",
+      reason: `Tenant '${principal.tenant_id}' is inactive.`,
     };
   }
 
@@ -316,6 +328,7 @@ export function evaluatePolicyRequest(
       reason,
       principal: sanitizedPrincipal,
       requestedAction: sanitizedAction,
+      tenantSector: sanitizedPrincipal.tenant_id ? tenantStore.getSector(sanitizedPrincipal.tenant_id) : null,
       nowIso,
     }),
     approvedTool: null,
@@ -336,6 +349,44 @@ export function evaluatePolicyRequest(
   const principalCheck = validatePrincipalContext(principal, tenantStore);
   if (!principalCheck.ok) {
     return failDeny(principalCheck.reasonCode, principalCheck.reason);
+  }
+
+  const dbPrincipal = tenantStore.getPrincipalRecord(principal.tenant_id as string, principal.sub);
+  if (dbPrincipal) {
+    if (!dbPrincipal.is_active) {
+      return failDeny("DENY_INACTIVE_ENTITY", `Principal '${principal.sub}' is inactive.`);
+    }
+    if (dbPrincipal.tier !== principal.tier) {
+      return failDeny(
+        "DENY_PRINCIPAL_MISMATCH",
+        `Principal '${principal.sub}' claimed tier ${String(principal.tier)} != DB tier ${String(dbPrincipal.tier)}.`,
+      );
+    }
+    const unitAllowed =
+      dbPrincipal.primary_unit_id === principal.branch_id ||
+      dbPrincipal.authorized_units.includes(principal.branch_id as string);
+    if (!unitAllowed) {
+      return failDeny(
+        "DENY_PRINCIPAL_MISMATCH",
+        `Principal '${principal.sub}' is not assigned to org unit '${String(principal.branch_id)}'.`,
+      );
+    }
+    if (principal.authorized_branches) {
+      const dbSet = new Set(dbPrincipal.authorized_units);
+      for (const b of principal.authorized_branches) {
+        if (!dbSet.has(b)) {
+          return failDeny(
+            "DENY_CROSS_BRANCH",
+            `Principal '${principal.sub}' authorized_branches excludes '${b}'.`,
+          );
+        }
+      }
+    }
+  } else if (tenantStore.isRegisteredPrincipalRequired()) {
+    return failDeny(
+      "DENY_PRINCIPAL_MISMATCH",
+      `Principal '${principal.sub}' is not registered in tenant '${String(principal.tenant_id)}'.`,
+    );
   }
 
   if (!requested_action.target_tenant_id || !requested_action.target_branch_id) {
@@ -385,6 +436,14 @@ export function evaluatePolicyRequest(
     return failDeny(
       "DENY_UNKNOWN_TOOL",
       `Tool '${requested_action.tool_name}' is not registered in @odin/contracts manifests.`,
+    );
+  }
+
+  const tenantSector = tenantStore.getSector(tenantId) ?? "retail";
+  if (manifest.sector !== "shared" && manifest.sector !== tenantSector) {
+    return failDeny(
+      "DENY_SECTOR_MISMATCH",
+      `Cross-sector access denied: tenant '${tenantId}' (${tenantSector}) cannot invoke ${manifest.sector} tool '${manifest.tool_name}'.`,
     );
   }
 
@@ -472,6 +531,7 @@ export function evaluatePolicyRequest(
       max_risk_class: tokenMaxRiskClass,
       shadow_mode: effectiveShadowMode,
     },
+    tenantSector,
     hitlRequired,
     nowIso,
   });
@@ -650,6 +710,19 @@ export function evaluateHitlApprover(
     );
   }
 
+  const dbApprover = tenantStore.getPrincipalRecord(approverTenantId, approver.sub);
+  if (dbApprover) {
+    if (!dbApprover.is_active) {
+      return failHitlDeny("DENY_INACTIVE_ENTITY", `Approver '${approver.sub}' is inactive.`);
+    }
+    if (dbApprover.tier !== 3) {
+      return failHitlDeny(
+        "DENY_PRINCIPAL_MISMATCH",
+        `Principal '${approver.sub}' DB tier ${String(dbApprover.tier)} cannot claim Tier 3 approver authority.`,
+      );
+    }
+  }
+
   if (!approverCheck.effectiveBranches.includes(hitl_request.branch_id)) {
     return failHitlDeny(
       "DENY_CROSS_BRANCH",
@@ -672,6 +745,14 @@ export function evaluateHitlApprover(
     return failHitlDeny(
       "DENY_UNKNOWN_TOOL",
       `Tool '${hitl_request.tool_name}' is not registered in @odin/contracts manifests.`,
+    );
+  }
+
+  const hitlTenantSector = tenantStore.getSector(approverTenantId) ?? "retail";
+  if (manifest.sector !== "shared" && manifest.sector !== hitlTenantSector) {
+    return failHitlDeny(
+      "DENY_SECTOR_MISMATCH",
+      `Cross-sector HITL approval denied: tenant '${approverTenantId}' (${hitlTenantSector}) cannot approve ${manifest.sector} tool '${manifest.tool_name}'.`,
     );
   }
 
@@ -701,6 +782,7 @@ export function evaluateHitlApprover(
       max_risk_class: 2,
       shadow_mode: effectiveShadowMode,
     },
+    tenantSector: hitlTenantSector,
     hitlRequired: false,
     nowIso,
   });
@@ -790,6 +872,15 @@ export function evaluateShadowModeToggle(
     );
   }
 
+  const dbTogglePrincipal = tenantStore.getPrincipalRecord(tenant_id, principal.sub);
+  if (dbTogglePrincipal && (!dbTogglePrincipal.is_active || dbTogglePrincipal.tier !== 3)) {
+    return failToggleDeny(
+      "DENY_PRINCIPAL_MISMATCH",
+      `Principal '${principal.sub}' is inactive or does not hold DB Tier 3 authority.`,
+    );
+  }
+
+  const toggleTenantSector = tenantStore.getSector(tenant_id) ?? "retail";
   const previousShadowMode = tenantStore.getShadowMode(tenant_id);
   const decision = buildAllowDecision({
     reasonCode: "ALLOWED",
@@ -809,6 +900,7 @@ export function evaluateShadowModeToggle(
       max_risk_class: 2,
       shadow_mode,
     },
+    tenantSector: toggleTenantSector,
     hitlRequired: false,
     nowIso,
   });

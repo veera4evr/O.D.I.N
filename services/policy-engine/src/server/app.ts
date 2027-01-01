@@ -1,13 +1,27 @@
 import { randomUUID } from "node:crypto";
 import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { getToolManifest, validatePolicyDecision, type PolicyDecision } from "@odin/contracts";
+import { getToolManifest, validatePolicyDecision, type PolicyDecision, type Tier } from "@odin/contracts";
 import type { AuditWriter } from "../audit/audit-writer.js";
+import type { OidcIdentityProvider } from "../auth/oidc-idp.js";
+import { verifyDummyPasswordScrypt, verifyScryptPassword } from "../auth/password.js";
 import {
   evaluateHitlApprover,
   evaluatePolicyRequest,
   evaluateShadowModeToggle,
 } from "../evaluator/policy-evaluator.js";
-import type { TenantPolicyStore } from "../evaluator/tenant-policy.js";
+import {
+  isValidNonEmptyIdFormat,
+  validateAuthLoginInput,
+  validateOrgChartResolveInput,
+} from "../evaluator/request-validators.js";
+import {
+  InMemoryTenantPolicyRepository,
+  SYSTEM_AUDIT_BRANCH,
+  SYSTEM_AUDIT_TENANT,
+  extractSnapshotHints,
+  type TenantPolicyRepository,
+  type TenantPolicyStore,
+} from "../evaluator/tenant-policy.js";
 import type {
   EvaluateHttpResponse,
   HitlVerifyHttpResponse,
@@ -19,6 +33,8 @@ export const MAX_REQUEST_BODY_BYTES = 65_536; // 64 KB strict cap
 
 export interface PolicyEngineServerDeps {
   readonly tenantStore: TenantPolicyStore;
+  readonly tenantRepository?: TenantPolicyRepository;
+  readonly oidcIdp?: OidcIdentityProvider;
   readonly tokenIssuer: OboTokenIssuer;
   readonly auditWriter: AuditWriter;
   readonly now?: () => Date;
@@ -130,6 +146,8 @@ function buildInternalErrorDecision(base: PolicyDecision, reason: string): Polic
 
 export function createPolicyEngineServer(deps: PolicyEngineServerDeps): Server {
   const now = deps.now ?? (() => new Date());
+  const tenantRepository =
+    deps.tenantRepository ?? new InMemoryTenantPolicyRepository(deps.tenantStore);
 
   return http.createServer(async (req, res) => {
     try {
@@ -148,6 +166,7 @@ export function createPolicyEngineServer(deps: PolicyEngineServerDeps): Server {
             ok: dbHealth.ok,
             service: "policy-engine",
             key_id: keyMeta.kid,
+            oidc_key_id: deps.oidcIdp?.getJwks().keys[0]?.kid ?? null,
             db_role: dbHealth.role,
           });
         } catch {
@@ -170,10 +189,25 @@ export function createPolicyEngineServer(deps: PolicyEngineServerDeps): Server {
         return;
       }
 
+      if (urlPath === "/v1/auth/jwks") {
+        if (method !== "GET") {
+          sendJson(res, 405, { error: "METHOD_NOT_ALLOWED" });
+          return;
+        }
+        if (!deps.oidcIdp) {
+          sendJson(res, 503, { error: "OIDC_IDP_NOT_CONFIGURED" });
+          return;
+        }
+        sendJson(res, 200, deps.oidcIdp.getJwks());
+        return;
+      }
+
       if (
         urlPath !== "/v1/evaluate" &&
         urlPath !== "/v1/hitl/verify-approver" &&
-        urlPath !== "/v1/shadow-mode"
+        urlPath !== "/v1/shadow-mode" &&
+        urlPath !== "/v1/auth/login" &&
+        urlPath !== "/v1/org-chart/resolve"
       ) {
         sendJson(res, 404, { error: "NOT_FOUND", verdict: "DENY", obo_token: null });
         return;
@@ -209,8 +243,155 @@ export function createPolicyEngineServer(deps: PolicyEngineServerDeps): Server {
         return;
       }
 
+      if (urlPath === "/v1/auth/login") {
+        if (!deps.oidcIdp) {
+          sendJson(res, 503, { error: "OIDC_IDP_NOT_CONFIGURED" });
+          return;
+        }
+        const loginCheck = validateAuthLoginInput(body);
+        if (!loginCheck.ok) {
+          sendJson(res, 400, {
+            error: "INVALID_REQUEST",
+            message: "identifier and password are required.",
+          });
+          return;
+        }
+
+        const identifier = loginCheck.value.identifier.trim();
+        const password = loginCheck.value.password;
+        const matched = await tenantRepository.lookupPrincipalForLogin(identifier);
+        let passwordValid = false;
+        if (!matched) {
+          // Constant-time anti-enumeration: burn equivalent scrypt CPU time on missing users.
+          await verifyDummyPasswordScrypt(password);
+        } else {
+          passwordValid = await verifyScryptPassword(password, matched.password_hash);
+        }
+
+        const auditActorSub = matched
+          ? matched.principal_sub
+          : isValidNonEmptyIdFormat(identifier)
+            ? identifier
+            : "anonymous_login";
+
+        // Law 5 Fail-Closed Audit Gate: commit AUTH_EVENT before returning any credential or 401.
+        let authAuditId: string;
+        try {
+          const receipt = await deps.auditWriter.record({
+            tenantId: matched ? matched.tenant_id : SYSTEM_AUDIT_TENANT,
+            branchId: matched ? matched.primary_unit_id : SYSTEM_AUDIT_BRANCH,
+            actorSub: auditActorSub,
+            actorTier: matched ? matched.tier : 0,
+            eventType: "AUTH_EVENT",
+            verdict: passwordValid && matched ? "ALLOW" : "DENY",
+            toolName: null,
+            riskClass: null,
+            policyDecisionId: null,
+            oboTokenJti: null,
+            hitlApprovalId: null,
+            payload: {
+              auth_method: "oidc_local_ed25519",
+              outcome: passwordValid && matched ? "AUTH_LOGIN_SUCCESS" : "AUTH_INVALID_CREDENTIALS",
+              sector: matched?.sector ?? null,
+            },
+          });
+          authAuditId = receipt.eventId;
+        } catch {
+          sendJson(res, 503, {
+            error: "AUDIT_PERSISTENCE_FAILED",
+            message: "Audit log persistence failed during login; failing closed (Law 5).",
+            audit_event_id: null,
+          });
+          return;
+        }
+
+        if (!matched || !passwordValid) {
+          sendJson(res, 401, {
+            error: "AUTH_INVALID_CREDENTIALS",
+            message: "Invalid username/email or password.",
+            audit_event_id: authAuditId,
+          });
+          return;
+        }
+
+        const orgResolution = await tenantRepository.resolveOrgChart({
+          sub: matched.principal_sub,
+          tenant_id: matched.tenant_id,
+          tier: matched.tier,
+          branch_id: matched.primary_unit_id,
+          authorized_branches: [...matched.authorized_units],
+        });
+
+        const issued = deps.oidcIdp.issueIdToken(
+          {
+            sub: matched.principal_sub,
+            email: matched.email,
+            name: matched.display_name,
+            role_title: matched.role_title,
+            tenant_id: matched.tenant_id,
+            sector: matched.sector,
+            tier: matched.tier,
+            branch_id: matched.primary_unit_id,
+            authorized_branches: [...matched.authorized_units],
+          },
+          { nowSeconds: Math.floor(now().getTime() / 1000) },
+        );
+
+        sendJson(res, 200, {
+          ...issued,
+          principal: {
+            sub: matched.principal_sub,
+            email: matched.email,
+            display_name: matched.display_name,
+            role_title: matched.role_title,
+            tenant_id: matched.tenant_id,
+            sector: matched.sector,
+            tier: matched.tier,
+            branch_id: matched.primary_unit_id,
+            authorized_branches: [...matched.authorized_units],
+          },
+          org_chart: orgResolution ?? {
+            tenant: {
+              tenant_id: matched.tenant_id,
+              display_name: matched.tenant_display_name,
+              sector: matched.sector,
+              shadow_mode_default: matched.shadow_mode_default,
+              shadow_mode_active: matched.shadow_mode_active,
+            },
+            units: [],
+          },
+          audit_event_id: authAuditId,
+        });
+        return;
+      }
+
+      if (urlPath === "/v1/org-chart/resolve") {
+        const resolveCheck = validateOrgChartResolveInput(body);
+        if (!resolveCheck.ok) {
+          sendJson(res, 400, {
+            error: "DENY_INVALID_CONTEXT",
+            reason_code: "DENY_INVALID_CONTEXT",
+            message: resolveCheck.errors.join("; "),
+          });
+          return;
+        }
+        const resolved = await tenantRepository.resolveOrgChart(resolveCheck.value.principal);
+        if (!resolved) {
+          sendJson(res, 403, {
+            error: "DENY_INVALID_CONTEXT",
+            reason_code: "DENY_INVALID_CONTEXT",
+            message: "Unable to resolve active org-chart scope for principal.",
+          });
+          return;
+        }
+        sendJson(res, 200, resolved);
+        return;
+      }
+
+      const activeStore = await tenantRepository.resolveSnapshot(extractSnapshotHints(body));
+
       if (urlPath === "/v1/evaluate") {
-        const outcome = evaluatePolicyRequest(body, deps.tenantStore, now());
+        const outcome = evaluatePolicyRequest(body, activeStore, now());
 
         const requestedManifest = getToolManifest(outcome.decision.requested_action.tool_name);
         // Law 5 Fail-Closed Gate: persist audit row BEFORE signing or returning any OBO token.
@@ -285,7 +466,7 @@ export function createPolicyEngineServer(deps: PolicyEngineServerDeps): Server {
       }
 
       if (urlPath === "/v1/hitl/verify-approver") {
-        const outcome = evaluateHitlApprover(body, deps.tenantStore, now());
+        const outcome = evaluateHitlApprover(body, activeStore, now());
         const hitlManifest = getToolManifest(outcome.decision.requested_action.tool_name);
 
         let auditEventId: string;
@@ -363,7 +544,7 @@ export function createPolicyEngineServer(deps: PolicyEngineServerDeps): Server {
       }
 
       // POST /v1/shadow-mode
-      const outcome = evaluateShadowModeToggle(body, deps.tenantStore, now());
+      const outcome = evaluateShadowModeToggle(body, activeStore, now());
       let auditEventId: string;
       try {
         const receipt = await deps.auditWriter.record({
@@ -413,9 +594,14 @@ export function createPolicyEngineServer(deps: PolicyEngineServerDeps): Server {
         outcome.targetTenantId !== null &&
         outcome.nextShadowMode !== null
       ) {
-        const updated = deps.tenantStore.setShadowMode(
+        const updated = await tenantRepository.persistShadowMode(
           outcome.targetTenantId,
           outcome.nextShadowMode,
+          {
+            sub: outcome.decision.principal.sub,
+            tier: (outcome.decision.principal.tier ?? 3) as Tier,
+            branch_id: outcome.decision.principal.branch_id ?? outcome.auditBranchId,
+          },
         );
         const okPayload: ShadowModeToggleHttpResponse = {
           tenant_id: outcome.targetTenantId,
@@ -432,7 +618,7 @@ export function createPolicyEngineServer(deps: PolicyEngineServerDeps): Server {
         tenant_id: outcome.targetTenantId ?? "unknown",
         previous_shadow_mode: outcome.previousShadowMode,
         shadow_mode: outcome.targetTenantId
-          ? deps.tenantStore.getShadowMode(outcome.targetTenantId)
+          ? activeStore.getShadowMode(outcome.targetTenantId)
           : null,
         decision: outcome.decision,
         audit_event_id: auditEventId,

@@ -65,7 +65,71 @@ class _MockStack:
         if path == "/health":
             return httpx.Response(200, json={"ok": True, "db_role": "odin_app", "key_id": self.cfg.obo_key_id})
 
+        if path == "/v1/org-chart/resolve":
+            body = json.loads(request.content.decode("utf-8"))
+            principal = body["principal"]
+            is_health = principal["tenant_id"] == "tenant_health_01"
+            return httpx.Response(
+                200,
+                json={
+                    "tenant": {
+                        "tenant_id": principal["tenant_id"],
+                        "display_name": "St. Jude" if is_health else "Retail Corp",
+                        "sector": "healthcare" if is_health else "retail",
+                        "shadow_mode_default": True,
+                        "shadow_mode_active": False,
+                    },
+                    "units": [],
+                    "principal": principal,
+                },
+            )
+
         if path == "/v1/tools/manifest":
+            sector = request.url.params.get("sector")
+            if sector == "healthcare":
+                return httpx.Response(
+                    200,
+                    json={
+                        "tools": [
+                            {
+                                "tool_name": "health.supplies.lookup",
+                                "sector": "healthcare",
+                                "risk_class": 0,
+                                "min_tier": 1,
+                                "classification": "operational",
+                                "branch_scope": "single_branch",
+                                "requires_idempotency_key": False,
+                                "requires_hitl": False,
+                                "description": "Health Lookup",
+                                "input_schema": {},
+                            },
+                            {
+                                "tool_name": "erp.docs.search",
+                                "sector": "shared",
+                                "risk_class": 0,
+                                "min_tier": 1,
+                                "classification": "operational",
+                                "branch_scope": "single_branch",
+                                "requires_idempotency_key": False,
+                                "requires_hitl": False,
+                                "description": "Docs",
+                                "input_schema": {},
+                            },
+                            {
+                                "tool_name": "health.supplies.adjust_stock",
+                                "sector": "healthcare",
+                                "risk_class": 1,
+                                "min_tier": 2,
+                                "classification": "branch_confidential",
+                                "branch_scope": "single_branch",
+                                "requires_idempotency_key": True,
+                                "requires_hitl": False,
+                                "description": "Health Adjust",
+                                "input_schema": {},
+                            },
+                        ]
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
@@ -169,6 +233,7 @@ class _MockStack:
                     },
                 )
 
+            is_health = principal["tenant_id"] == "tenant_health_01"
             max_rc = 0 if tier == 1 else 1
             tok, claims = self._mint(
                 sub=principal["sub"],
@@ -179,6 +244,8 @@ class _MockStack:
                 max_risk_class=max_rc,
                 shadow_mode=bool(action["shadow_mode"]),
             )
+            claims["sector"] = "healthcare" if is_health else "retail"
+            tok = jwt.encode(claims, self.priv, algorithm="EdDSA", headers={"kid": self.cfg.obo_key_id})
             self.audit_events.append({"event_id": audit_id, "verdict": "ALLOW", "tool_name": tool_name})
             return httpx.Response(
                 200,
@@ -198,6 +265,7 @@ class _MockStack:
                             "max_risk_class": max_rc,
                             "shadow_mode": bool(action["shadow_mode"]),
                         },
+                        "tenant_sector": "healthcare" if is_health else "retail",
                         "obo_token_jti": claims["jti"],
                         "hitl_required": False,
                     },
@@ -265,6 +333,33 @@ class _MockStack:
                         },
                     },
                 )
+            if tool == "health.supplies.adjust_stock":
+                if self.fail_second_adjust and self.invoked_tools.count("health.supplies.adjust_stock") >= 2:
+                    return httpx.Response(
+                        422,
+                        json={
+                            "error": "NEGATIVE_STOCK_FORBIDDEN",
+                            "message": "Simulated step 2 failure",
+                            "verdict": "DENY",
+                            "audit_event_id": audit_id,
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "statusCode": 200,
+                        "status": "EXECUTED",
+                        "tool_name": tool,
+                        "risk_class": 1,
+                        "simulated": False,
+                        "audit_event_id": audit_id,
+                        "hitl_approval_id": None,
+                        "data": {
+                            "pre_image": {"supply_code": body["arguments"]["supply_code"], "quantity": 48},
+                            "post_image": {"supply_code": body["arguments"]["supply_code"], "quantity": 46},
+                        },
+                    },
+                )
             if tool == "erp.inventory.adjust_stock":
                 if self.fail_second_adjust and self.invoked_tools.count("erp.inventory.adjust_stock") >= 2:
                     return httpx.Response(
@@ -318,6 +413,25 @@ class _MockStack:
         if path == "/v1/tools/rollback":
             body = json.loads(request.content.decode("utf-8"))
             self.rolled_back_keys.append(body["target_idempotency_key"])
+            rb_tool = body.get("tool_name") or "erp.inventory.rollback_adjustment"
+            if rb_tool == "health.supplies.adjust_stock":
+                return httpx.Response(
+                    200,
+                    json={
+                        "statusCode": 200,
+                        "status": "EXECUTED",
+                        "tool_name": "health.supplies.adjust_stock",
+                        "risk_class": 1,
+                        "simulated": False,
+                        "audit_event_id": str(uuid4()),
+                        "hitl_approval_id": None,
+                        "data": {
+                            "rolled_back": True,
+                            "pre_image": {"supply_code": "MED-MORPH-10MG", "quantity": 46},
+                            "post_image": {"supply_code": "MED-MORPH-10MG", "quantity": 48},
+                        },
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
@@ -542,3 +656,90 @@ async def test_api_hardening_prompt_injection_audit_continuity_and_saga_rollback
                 assert body4["grounding"]["verified"] is False
                 assert "777" not in body4["answer"]
                 assert "99.99" not in body4["answer"]
+
+    # 7. Healthcare Multi-step Class 1 Saga auto-rollback routes to health.supplies.adjust_stock & /v1/agent/rollback
+    class _HealthTwoStepClass1(LlmAdapter):
+        async def generate_plan(self, **kwargs: Any) -> PlannerPlan:
+            assert kwargs.get("tenant_sector") == "healthcare"
+            return PlannerPlan(
+                intent_type="multi_step_class1",
+                steps=[
+                    PlannedToolStep(
+                        tool_name="health.supplies.adjust_stock",
+                        target_branch_id="dept_pharmacy",
+                        arguments={
+                            "action": "adjust",
+                            "supply_code": "MED-MORPH-10MG",
+                            "delta": -2,
+                            "reason": "Step 1",
+                        },
+                        shadow_mode=False,
+                    ),
+                    PlannedToolStep(
+                        tool_name="health.supplies.adjust_stock",
+                        target_branch_id="dept_pharmacy",
+                        arguments={
+                            "action": "adjust",
+                            "supply_code": "MED-INSULIN-100U",
+                            "delta": -5,
+                            "reason": "Step 2 fails",
+                        },
+                        shadow_mode=False,
+                    ),
+                ],
+            )
+
+        async def synthesize_response(self, **_kwargs: Any) -> VerifierSynthesisOutput:
+            return VerifierSynthesisOutput(answer="OK")
+
+    stack_h = _MockStack(cfg, priv)
+    stack_h.fail_second_adjust = True
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stack_h.handle)) as mock_http:
+        app_h = create_app(config=cfg, http_client=mock_http, llm_adapter_override=_HealthTwoStepClass1())
+        async with (
+            app_h.router.lifespan_context(app_h),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app_h), base_url="http://test") as client_h,
+        ):
+            h_saga = await client_h.post(
+                "/v1/agent/query",
+                json={
+                    "principal": {
+                        "sub": "pharmacist_lead_02",
+                        "tenant_id": "tenant_health_01",
+                        "tier": 2,
+                        "branch_id": "dept_pharmacy",
+                    },
+                    "query": "Dispense MED-MORPH-10MG and MED-INSULIN-100U",
+                    "shadow_mode": False,
+                    "idempotency_key": "health-saga-key",
+                },
+            )
+            assert h_saga.status_code == 422
+            assert stack_h.rolled_back_keys == ["health-saga-key-s0"]
+            assert any(
+                e["tool_name"] == "health.supplies.adjust_stock" and e["verdict"] == "ALLOW"
+                for e in stack_h.audit_events
+            )
+
+            # Direct /v1/agent/rollback for Healthcare resolves tenant_sector -> health.supplies.adjust_stock
+            h_rb = await client_h.post(
+                "/v1/agent/rollback",
+                json={
+                    "principal": {
+                        "sub": "pharmacist_lead_02",
+                        "tenant_id": "tenant_health_01",
+                        "tier": 2,
+                        "branch_id": "dept_pharmacy",
+                    },
+                    "branch_id": "dept_pharmacy",
+                    "idempotency_key": "ui-health-rb-key-01",
+                    "target_idempotency_key": "health-saga-key-s0",
+                    "reason": "Manual healthcare rollback verification",
+                    "shadow_mode": False,
+                },
+            )
+            assert h_rb.status_code == 200
+            h_rb_body = h_rb.json()
+            assert h_rb_body["verdict"] == "ROLLED_BACK"
+            assert h_rb_body["tool_execution"]["tool_name"] == "health.supplies.adjust_stock"
+            assert stack_h.rolled_back_keys == ["health-saga-key-s0", "health-saga-key-s0"]

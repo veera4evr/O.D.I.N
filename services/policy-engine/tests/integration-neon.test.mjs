@@ -351,8 +351,136 @@ test("Live Neon HTTP integration: RLS audit persistence, Class 2 token separatio
         await verifyClient.query("ROLLBACK");
       }
     }
+
+    // 10. Milestone 2.2: Live OIDC /v1/auth/login, /v1/auth/jwks, /v1/org-chart/resolve,
+    //     anti-enumeration uniform 401, cross-sector DENY_SECTOR_MISMATCH, & durable Shadow Mode across restart
+    const jwksRes = await fetch(`${baseUrl}/v1/auth/jwks`);
+    assert.equal(jwksRes.status, 200);
+    const jwksJson = await jwksRes.json();
+    assert.equal(jwksJson.keys.length, 1);
+    assert.equal(jwksJson.keys[0].alg, "EdDSA");
+    assert.notEqual(jwksJson.keys[0].kid, expectedKid);
+
+    // Invalid password and unknown email produce identical 401 error payload
+    const badPw = await postJson(`${baseUrl}/v1/auth/login`, {
+      identifier: "nurse_ward_a_01@health.odin.local",
+      password: "WrongPassword999!",
+    });
+    assert.equal(badPw.status, 401);
+    assert.equal(badPw.json.error, "AUTH_INVALID_CREDENTIALS");
+
+    const unknownUser = await postJson(`${baseUrl}/v1/auth/login`, {
+      identifier: "nonexistent.user@health.odin.local",
+      password: "OdinDemo!2026",
+    });
+    assert.equal(unknownUser.status, 401);
+    assert.equal(unknownUser.json.error, "AUTH_INVALID_CREDENTIALS");
+    assert.equal(badPw.json.message, unknownUser.json.message);
+
+    // Valid Nurse Tier 1 login + Org-Chart resolution + cross-sector deny
+    const nurseLogin = await postJson(`${baseUrl}/v1/auth/login`, {
+      identifier: "nurse_ward_a_01@health.odin.local",
+      password: "OdinDemo!2026",
+    });
+    assert.equal(nurseLogin.status, 200);
+    assert.ok(nurseLogin.json.id_token);
+    assert.equal(nurseLogin.json.principal.tenant_id, "tenant_health_01");
+    assert.equal(nurseLogin.json.principal.sector, "healthcare");
+    assert.equal(nurseLogin.json.principal.tier, 1);
+
+    const orgRes = await postJson(`${baseUrl}/v1/org-chart/resolve`, {
+      principal: {
+        sub: "cmo_hq_03",
+        tenant_id: "tenant_health_01",
+        tier: 3,
+        branch_id: "dept_pharmacy",
+        authorized_branches: ["dept_pharmacy", "dept_ward_a"],
+      },
+    });
+    assert.equal(orgRes.status, 200);
+    assert.equal(orgRes.json.tenant.sector, "healthcare");
+    assert.equal(orgRes.json.units.length, 2);
+
+    const crossSectorDeny = await postJson(`${baseUrl}/v1/evaluate`, {
+      principal: {
+        sub: "pharmacist_lead_02",
+        tenant_id: "tenant_health_01",
+        tier: 2,
+        branch_id: "dept_pharmacy",
+      },
+      requested_action: {
+        tool_name: "erp.inventory.lookup",
+        risk_class: 0,
+        target_tenant_id: "tenant_health_01",
+        target_branch_id: "dept_pharmacy",
+        shadow_mode: true,
+      },
+    });
+    assert.equal(crossSectorDeny.status, 403);
+    assert.equal(crossSectorDeny.json.decision.reason_code, "DENY_SECTOR_MISMATCH");
+
+    // DB-backed durable Shadow Mode toggle: turn OFF for tenant_health_01, restart runtime, verify still OFF!
+    const healthShadowOff = await postJson(`${baseUrl}/v1/shadow-mode`, {
+      principal: {
+        sub: "cmo_hq_03",
+        tenant_id: "tenant_health_01",
+        tier: 3,
+        branch_id: "dept_pharmacy",
+        authorized_branches: ["dept_pharmacy", "dept_ward_a"],
+      },
+      tenant_id: "tenant_health_01",
+      shadow_mode: false,
+    });
+    assert.equal(healthShadowOff.status, 200);
+    assert.equal(healthShadowOff.json.shadow_mode, false);
   } finally {
     await verifyClient.end();
     await runtime.close();
+  }
+
+  // Fresh Policy Engine instance verifies PostgreSQL persisted shadow_mode_active = false across restart!
+  const runtimeAfterRestart = createPolicyEngineRuntime({
+    hostOverride: "127.0.0.1",
+    portOverride: 0,
+  });
+  await new Promise((resolve) => runtimeAfterRestart.server.listen(0, "127.0.0.1", resolve));
+  const restartAddr = runtimeAfterRestart.server.address();
+  const restartUrl = `http://127.0.0.1:${restartAddr.port}`;
+  try {
+    const postRestartEval = await postJson(`${restartUrl}/v1/evaluate`, {
+      principal: {
+        sub: "pharmacist_lead_02",
+        tenant_id: "tenant_health_01",
+        tier: 2,
+        branch_id: "dept_pharmacy",
+      },
+      requested_action: {
+        tool_name: "health.supplies.adjust_stock",
+        risk_class: 1,
+        target_tenant_id: "tenant_health_01",
+        target_branch_id: "dept_pharmacy",
+        shadow_mode: false,
+      },
+    });
+    assert.equal(postRestartEval.status, 200);
+    assert.equal(postRestartEval.json.token_claims.shadow_mode, false);
+    assert.equal(postRestartEval.json.token_claims.sector, "healthcare");
+
+    // Restore fail-closed shadow_mode = true for tenant_health_01
+    const restoreHealthShadow = await postJson(`${restartUrl}/v1/shadow-mode`, {
+      principal: {
+        sub: "cmo_hq_03",
+        tenant_id: "tenant_health_01",
+        tier: 3,
+        branch_id: "dept_pharmacy",
+        authorized_branches: ["dept_pharmacy", "dept_ward_a"],
+      },
+      tenant_id: "tenant_health_01",
+      shadow_mode: true,
+    });
+    assert.equal(restoreHealthShadow.status, 200);
+    assert.equal(restoreHealthShadow.json.shadow_mode, true);
+  } finally {
+    await runtimeAfterRestart.close();
   }
 });

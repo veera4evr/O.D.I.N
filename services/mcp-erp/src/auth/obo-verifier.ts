@@ -283,6 +283,14 @@ export function authorizeOboScope(
     );
   }
 
+  if (claims.sector && manifest.sector !== "shared" && manifest.sector !== claims.sector) {
+    throw new OboAuthError(
+      403,
+      "DENY_SECTOR_MISMATCH",
+      `Cross-sector execution denied: token sector '${claims.sector}' cannot invoke ${manifest.sector} tool '${manifest.tool_name}'.`,
+    );
+  }
+
   if (manifest.tool_name === "erp.docs.ingest" && claims.tier < manifest.min_tier) {
     throw new OboAuthError(
       403,

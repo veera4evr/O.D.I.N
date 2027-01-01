@@ -7,6 +7,7 @@
   "required": [
     "tool_name",
     "version",
+    "sector",
     "risk_class",
     "min_tier",
     "classification",
@@ -25,6 +26,9 @@
     "version": {
       "type": "string",
       "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "sector": {
+      "$ref": "common.schema.json#/$defs/tool_sector"
     },
     "risk_class": {
       "$ref": "common.schema.json#/$defs/risk_class"

@@ -1,31 +1,37 @@
 import { randomUUID } from "node:crypto";
-import { PHASE1_PERSONAS } from "@/lib/personas";
+import { PHASE1_PERSONAS, buildPersonaPresetFromSession } from "@/lib/personas";
 import { getBackendServiceUrls } from "@/lib/server/backend-config";
 import {
+  authenticateBffRequest,
   evaluateOboToolSession,
   fetchUpstreamJson,
   isJsonRecord,
   noStoreJson,
   parseJsonRequestBody,
-  resolvePrincipalFromBody,
 } from "@/lib/server/odin-proxy";
 import type {
+  AuthSessionUser,
   BranchSalesSummary,
+  HealthMetricsSummary,
+  HealthSupplyItem,
   InventoryItem,
+  OrgChartResolution,
   PersonaPreset,
   PolicyPrincipal,
+  Sector,
   ToolManifestItem,
 } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-function fallbackPersona(principal: {
-  sub: string;
-  tenant_id: string | null;
-  tier: 1 | 2 | 3 | null;
-  branch_id: string | null;
-  authorized_branches?: string[];
-}): PersonaPreset {
+function buildWorkspacePersona(
+  principal: PolicyPrincipal,
+  user: AuthSessionUser | null,
+  orgChart: OrgChartResolution | null,
+): PersonaPreset {
+  if (user) {
+    return buildPersonaPresetFromSession(user, orgChart);
+  }
   const matched = PHASE1_PERSONAS.find(
     (p) =>
       p.principal.sub === principal.sub &&
@@ -35,11 +41,12 @@ function fallbackPersona(principal: {
   );
   if (matched) return matched;
   return {
-    id: "tier_1_north",
+    id: principal.sub,
     shortLabel: principal.sub,
     roleTitle: `Tier ${String(principal.tier ?? 1)}`,
     tierBadge: `T${String(principal.tier ?? 1)}`,
-    summary: "Custom dev principal",
+    sector: orgChart?.tenant.sector ?? "retail",
+    summary: "Verified Principal",
     principal,
     availableBranches:
       principal.authorized_branches ?? (principal.branch_id ? [principal.branch_id] : []),
@@ -238,14 +245,206 @@ async function runSalesPipeline(params: {
   };
 }
 
+async function runHealthSuppliesPipeline(params: {
+  readonly mcpErpUrl: string;
+  readonly principal: PolicyPrincipal;
+  readonly inspectBranch: string;
+}): Promise<{
+  readonly suppliesResult: {
+    ok: boolean;
+    status: number;
+    items: HealthSupplyItem[];
+    error?: string;
+    reason_code?: string;
+  };
+  readonly shadowMode: boolean;
+  readonly auditIds: string[];
+}> {
+  const auditIds: string[] = [];
+  const supEval = await evaluateOboToolSession({
+    principal: params.principal,
+    toolName: "health.supplies.lookup",
+    targetBranchId: params.inspectBranch,
+    shadowMode: false,
+  });
+  if (supEval.auditEventId) {
+    auditIds.push(supEval.auditEventId);
+  }
+
+  if (!supEval.ok || !supEval.oboToken) {
+    return {
+      suppliesResult: {
+        ok: false,
+        status: supEval.status === 200 ? 403 : supEval.status,
+        items: [],
+        error:
+          typeof supEval.decision?.reason === "string"
+            ? supEval.decision.reason
+            : "Healthcare ward supplies access denied by Policy Engine.",
+        reason_code:
+          typeof supEval.decision?.reason_code === "string"
+            ? supEval.decision.reason_code
+            : "DENY_FORBIDDEN",
+      },
+      shadowMode: supEval.shadowMode,
+      auditIds,
+    };
+  }
+
+  const claims = isJsonRecord(supEval.rawData.token_claims) ? supEval.rawData.token_claims : null;
+  const supCall = await fetchUpstreamJson(`${params.mcpErpUrl}/v1/tools/invoke`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${supEval.oboToken}` },
+    body: {
+      invocation_id: randomUUID(),
+      tool_name: "health.supplies.lookup",
+      risk_class: 0,
+      tenant_id: params.principal.tenant_id,
+      branch_id: params.inspectBranch,
+      actor_sub: params.principal.sub,
+      actor_tier: params.principal.tier,
+      obo_token_jti: typeof claims?.jti === "string" ? claims.jti : randomUUID(),
+      shadow_mode: true,
+      idempotency_key: null,
+      arguments: { limit: 50 },
+      hitl_approval_id: null,
+      requested_at: new Date().toISOString(),
+    },
+  });
+  if (typeof supCall.data.audit_event_id === "string") {
+    auditIds.push(supCall.data.audit_event_id);
+  }
+  if (!supCall.ok) {
+    return {
+      suppliesResult: {
+        ok: false,
+        status: supCall.status,
+        items: [],
+        error:
+          typeof supCall.data.message === "string"
+            ? supCall.data.message
+            : "Healthcare supplies lookup failed.",
+        reason_code: typeof supCall.data.error === "string" ? supCall.data.error : "MCP_ERROR",
+      },
+      shadowMode: supEval.shadowMode,
+      auditIds,
+    };
+  }
+
+  const dataObj = isJsonRecord(supCall.data.data) ? supCall.data.data : {};
+  const items = Array.isArray(dataObj.supplies) ? (dataObj.supplies as HealthSupplyItem[]) : [];
+  return {
+    suppliesResult: { ok: true, status: 200, items },
+    shadowMode: supEval.shadowMode,
+    auditIds,
+  };
+}
+
+async function runHealthMetricsPipeline(params: {
+  readonly mcpErpUrl: string;
+  readonly principal: PolicyPrincipal;
+  readonly inspectBranch: string;
+}): Promise<{
+  readonly metricsResult: {
+    ok: boolean;
+    status: number;
+    summary: HealthMetricsSummary | null;
+    error?: string;
+    reason_code?: string;
+  };
+  readonly auditIds: string[];
+}> {
+  const auditIds: string[] = [];
+  const metEval = await evaluateOboToolSession({
+    principal: params.principal,
+    toolName: "health.metrics.summary",
+    targetBranchId: params.inspectBranch,
+    shadowMode: true,
+  });
+  if (metEval.auditEventId) {
+    auditIds.push(metEval.auditEventId);
+  }
+
+  if (!metEval.ok || !metEval.oboToken) {
+    return {
+      metricsResult: {
+        ok: false,
+        status: metEval.status === 200 ? 403 : metEval.status,
+        summary: null,
+        error:
+          typeof metEval.decision?.reason === "string"
+            ? metEval.decision.reason
+            : "Department confidential clinical metrics denied.",
+        reason_code:
+          typeof metEval.decision?.reason_code === "string"
+            ? metEval.decision.reason_code
+            : "DENY_TIER_INSUFFICIENT",
+      },
+      auditIds,
+    };
+  }
+
+  const claims = isJsonRecord(metEval.rawData.token_claims) ? metEval.rawData.token_claims : null;
+  const metCall = await fetchUpstreamJson(`${params.mcpErpUrl}/v1/tools/invoke`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${metEval.oboToken}` },
+    body: {
+      invocation_id: randomUUID(),
+      tool_name: "health.metrics.summary",
+      risk_class: 0,
+      tenant_id: params.principal.tenant_id,
+      branch_id: params.inspectBranch,
+      actor_sub: params.principal.sub,
+      actor_tier: params.principal.tier,
+      obo_token_jti: typeof claims?.jti === "string" ? claims.jti : randomUUID(),
+      shadow_mode: true,
+      idempotency_key: null,
+      arguments: { limit: 30 },
+      hitl_approval_id: null,
+      requested_at: new Date().toISOString(),
+    },
+  });
+  if (typeof metCall.data.audit_event_id === "string") {
+    auditIds.push(metCall.data.audit_event_id);
+  }
+  if (!metCall.ok) {
+    return {
+      metricsResult: {
+        ok: false,
+        status: metCall.status,
+        summary: null,
+        error:
+          typeof metCall.data.message === "string"
+            ? metCall.data.message
+            : "Clinical metrics lookup failed.",
+        reason_code: typeof metCall.data.error === "string" ? metCall.data.error : "MCP_ERROR",
+      },
+      auditIds,
+    };
+  }
+
+  const dataObj = isJsonRecord(metCall.data.data) ? metCall.data.data : {};
+  return {
+    metricsResult: {
+      ok: true,
+      status: 200,
+      summary: dataObj as unknown as HealthMetricsSummary,
+    },
+    auditIds,
+  };
+}
+
 export async function POST(request: Request): Promise<Response> {
   const parsed = await parseJsonRequestBody(request);
   if (!parsed.ok) return parsed.response;
 
-  const resolved = resolvePrincipalFromBody(parsed.data, "principal");
-  if (!resolved.ok) return resolved.response;
+  const auth = await authenticateBffRequest(request, parsed.data, {
+    fieldName: "principal",
+    allowPersonaInBody: true,
+  });
+  if (!auth.ok) return auth.response;
 
-  const { principal } = resolved;
+  const { principal } = auth;
   const inspectBranch =
     typeof parsed.data.inspect_branch_id === "string" &&
     parsed.data.inspect_branch_id.trim().length > 0
@@ -254,10 +453,89 @@ export async function POST(request: Request): Promise<Response> {
 
   const urls = getBackendServiceUrls();
 
-  // Parallelize manifest fetch, inventory pipeline, sales pipeline, and (when inspecting a
-  // different branch) home-branch Shadow Mode lookup to minimize Neon round-trips.
+  // Resolve authoritative DB Org-Chart + Sector from policy-engine BEFORE dispatching sector pipelines.
+  const orgRes = await fetchUpstreamJson(`${urls.policyEngineUrl}/v1/org-chart/resolve`, {
+    method: "POST",
+    body: { principal },
+    timeoutMs: 8_000,
+  });
+
+  if (!orgRes.ok && !(auth.authMode === "dev_harness" && orgRes.status === 404)) {
+    return noStoreJson(
+      {
+        ...orgRes.data,
+        served_for_persona_id: auth.personaId,
+        served_for_tenant_id: principal.tenant_id,
+      },
+      orgRes.status,
+    );
+  }
+
+  const orgChart: OrgChartResolution | null =
+    orgRes.ok && isJsonRecord(orgRes.data.tenant)
+      ? (orgRes.data as unknown as OrgChartResolution)
+      : null;
+
+  const sector: Sector = orgChart?.tenant.sector ?? auth.user?.sector ?? "retail";
+
+  const homeTool =
+    sector === "healthcare" ? "health.supplies.lookup" : "erp.inventory.lookup";
+
+  if (sector === "healthcare") {
+    const [manifestRes, suppliesOutcome, metricsOutcome, homeEvalOutcome] = await Promise.all([
+      fetchUpstreamJson(`${urls.mcpErpUrl}/v1/tools/manifest?sector=healthcare`, { timeoutMs: 8_000 }),
+      runHealthSuppliesPipeline({
+        mcpErpUrl: urls.mcpErpUrl,
+        principal,
+        inspectBranch,
+      }),
+      runHealthMetricsPipeline({
+        mcpErpUrl: urls.mcpErpUrl,
+        principal,
+        inspectBranch,
+      }),
+      inspectBranch === principal.branch_id
+        ? Promise.resolve(null)
+        : evaluateOboToolSession({
+            principal,
+            toolName: homeTool,
+            targetBranchId: principal.branch_id,
+            shadowMode: false,
+          }),
+    ]);
+
+    const auditEventIds = [
+      ...suppliesOutcome.auditIds,
+      ...metricsOutcome.auditIds,
+      ...(homeEvalOutcome?.auditEventId ? [homeEvalOutcome.auditEventId] : []),
+    ];
+    const tenantShadowMode = homeEvalOutcome
+      ? homeEvalOutcome.shadowMode
+      : suppliesOutcome.shadowMode;
+    const toolsManifest = Array.isArray(manifestRes.data.tools)
+      ? (manifestRes.data.tools as ToolManifestItem[])
+      : [];
+
+    return noStoreJson({
+      served_for_persona_id: auth.personaId,
+      served_for_tenant_id: principal.tenant_id,
+      sector,
+      org_chart: orgChart,
+      persona: buildWorkspacePersona(principal, auth.user, orgChart),
+      inspect_branch_id: inspectBranch,
+      tenant_shadow_mode: tenantShadowMode,
+      inventory: { ok: true, status: 200, items: [] },
+      sales: { ok: true, status: 200, summaries: [] },
+      supplies: suppliesOutcome.suppliesResult,
+      metrics: metricsOutcome.metricsResult,
+      tools_manifest: toolsManifest,
+      audit_event_ids: auditEventIds,
+    });
+  }
+
+  // Parallelize Retail manifest fetch, inventory pipeline, sales pipeline, and home-branch Shadow Mode lookup.
   const [manifestRes, inventoryOutcome, salesOutcome, homeEvalOutcome] = await Promise.all([
-    fetchUpstreamJson(`${urls.mcpErpUrl}/v1/tools/manifest`, { timeoutMs: 8_000 }),
+    fetchUpstreamJson(`${urls.mcpErpUrl}/v1/tools/manifest?sector=retail`, { timeoutMs: 8_000 }),
     runInventoryPipeline({
       mcpErpUrl: urls.mcpErpUrl,
       principal,
@@ -291,9 +569,11 @@ export async function POST(request: Request): Promise<Response> {
     : [];
 
   return noStoreJson({
-    served_for_persona_id: resolved.personaId ?? principal.sub,
+    served_for_persona_id: auth.personaId,
     served_for_tenant_id: principal.tenant_id,
-    persona: fallbackPersona(principal),
+    sector,
+    org_chart: orgChart,
+    persona: buildWorkspacePersona(principal, auth.user, orgChart),
     inspect_branch_id: inspectBranch,
     tenant_shadow_mode: tenantShadowMode,
     inventory: inventoryOutcome.inventoryResult,

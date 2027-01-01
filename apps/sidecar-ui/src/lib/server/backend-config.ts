@@ -42,3 +42,49 @@ export function getBackendServiceUrls(): BackendServiceUrls {
     ),
   };
 }
+
+export function isDevHarnessEnabled(): boolean {
+  return process.env.ODIN_ALLOW_DEV_HARNESS?.trim().toLowerCase() === "true";
+}
+
+export interface OidcServerConfig {
+  readonly issuer: string;
+  readonly audience: string;
+  readonly keyId: string | null;
+  readonly publicKeyPem: string | null;
+  readonly jwksUrl: string;
+  readonly ttlSeconds: number;
+}
+
+export function getOidcServerConfig(): OidcServerConfig {
+  const urls = getBackendServiceUrls();
+  const issuer =
+    process.env.ODIN_OIDC_ISSUER?.trim() || `${urls.policyEngineUrl}/v1/auth`;
+  const audience = process.env.ODIN_OIDC_AUDIENCE?.trim() || "odin-sidecar-ui";
+  const keyId = process.env.ODIN_OIDC_KEY_ID?.trim() || null;
+  const rawPem = process.env.ODIN_OIDC_PUBLIC_KEY_PEM?.trim() || null;
+  const publicKeyPem = rawPem ? rawPem.replace(/\\n/g, "\n") : null;
+  const jwksUrl =
+    process.env.ODIN_OIDC_JWKS_URL?.trim() || `${urls.policyEngineUrl}/v1/auth/jwks`;
+  const parsedTtl = Number(process.env.ODIN_OIDC_TTL_SECONDS?.trim() || "3600");
+  const ttlSeconds = Number.isInteger(parsedTtl) && parsedTtl >= 60 && parsedTtl <= 86_400 ? parsedTtl : 3600;
+
+  return {
+    issuer,
+    audience,
+    keyId,
+    publicKeyPem,
+    jwksUrl,
+    ttlSeconds,
+  };
+}
+
+export function getSessionCookieSecret(): string {
+  const secret = process.env.ODIN_SESSION_COOKIE_SECRET?.trim() ?? "";
+  if (secret.length < 32) {
+    throw new Error(
+      "FAIL_CLOSED: ODIN_SESSION_COOKIE_SECRET must be at least 32 characters in apps/sidecar-ui environment.",
+    );
+  }
+  return secret;
+}

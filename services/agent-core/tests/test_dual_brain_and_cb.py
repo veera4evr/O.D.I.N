@@ -253,3 +253,76 @@ async def test_circuit_breaker_and_gemini_store_false_and_local_openai(tmp_path:
                 query="q", documents=[], tool_receipts=[], policy_verdict_summary=None
             )
         assert local_cb.snapshot()["state"] == "OPEN"
+
+
+@pytest.mark.anyio
+async def test_brain_b_grounds_and_blocks_healthcare_supply_and_doc_hallucinations() -> None:
+    health_docs = [
+        RetrievedDocument(
+            tenant_id="tenant_health_01",
+            branch_id="dept_pharmacy",
+            doc_code="PHARM-CS-T2",
+            title="Schedule II Dispensing SOP",
+            content="Morphine MED-MORPH-10MG unit cost is 62.50 dollars under Tier 2 pharmacy review.",
+            required_tier=2,
+            classification="branch_confidential",
+        )
+    ]
+    health_receipts = [
+        {
+            "tool_name": "health.supplies.lookup",
+            "status": "EXECUTED",
+            "audit_event_id": str(uuid4()),
+            "data": {
+                "supplies": [
+                    {
+                        "supply_code": "MED-MORPH-10MG",
+                        "supply_name": "Morphine Sulfate 10mg/mL PCA Vials",
+                        "unit_id": "dept_pharmacy",
+                        "quantity": 48,
+                        "par_level": 25,
+                        "unit_cost": "62.50",
+                        "controlled_substance": True,
+                    }
+                ]
+            },
+        }
+    ]
+
+    ok_verifier = GroundingVerifier(
+        _DummyLlm(
+            VerifierSynthesisOutput(
+                answer=(
+                    "MED-MORPH-10MG at dept_pharmacy has 48 units (par 25, $62.50 per unit). "
+                    "Ref PHARM-CS-T2."
+                ),
+                cited_doc_codes=["PHARM-CS-T2"],
+                cited_skus=["MED-MORPH-10MG"],
+            )
+        )
+    )
+    ans, _cits, good_res = await ok_verifier.synthesize_and_verify(
+        query="morphine stock", documents=health_docs, tool_receipts=health_receipts
+    )
+    assert good_res.verified is True
+    assert "48 units" in ans
+
+    bad_verifier = GroundingVerifier(
+        _DummyLlm(
+            VerifierSynthesisOutput(
+                answer="MED-FAKE-99 has 777 units at $99.99 per CMO-AUDIT-T3.",
+                cited_doc_codes=["CMO-AUDIT-T3"],
+                cited_skus=["MED-FAKE-99"],
+            )
+        )
+    )
+    blocked_ans, _cits2, bad_res = await bad_verifier.synthesize_and_verify(
+        query="morphine stock", documents=health_docs, tool_receipts=health_receipts
+    )
+    assert bad_res.verified is False
+    codes = {v.code for v in bad_res.violations}
+    assert "UNGROUNDED_SKU" in codes
+    assert "UNGROUNDED_CITATION" in codes
+    assert "UNGROUNDED_NUMBER" in codes
+    assert "MED-FAKE-99" not in blocked_ans
+    assert "CMO-AUDIT-T3" not in blocked_ans

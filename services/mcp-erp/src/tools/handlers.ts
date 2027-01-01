@@ -5,21 +5,31 @@ import {
   findExistingDocCodes,
   getIdempotencyEntryForUpdate,
   getInventoryForUpdate,
+  getWardSupplyForUpdate,
   insertErpDocumentChunks,
   insertIdempotencyEntry,
   lookupInventory,
+  lookupWardSupplies,
   markIdempotencyRolledBack,
+  queryHealthDeptMetrics,
   querySalesDaily,
   searchErpDocumentsPreFiltered,
   updateInventoryQuantity,
   updateInventoryUnitPrice,
+  updateWardSupplyQuantity,
   upsertTransferredInventory,
+  upsertTransferredWardSupply,
 } from "../store/erp-repository.js";
 import type {
   AdjustStockArgs,
   DocsIngestRollbackArgs,
   DocsIngestUploadArgs,
   DocsSearchArgs,
+  HealthFormularyTransferArgs,
+  HealthMetricsSummaryArgs,
+  HealthSuppliesLookupArgs,
+  HealthSupplyAdjustRollbackArgs,
+  HealthSupplyAdjustUploadArgs,
   InventoryLookupArgs,
   PricingOverrideArgs,
   RollbackAdjustmentArgs,
@@ -773,4 +783,408 @@ export async function handleDocsIngestRollbackLive(
       post_image: postImage,
     },
   };
+}
+
+// ============================================================================
+// Healthcare Sector Tool Handlers (Class 0, Class 1 + Rollback, Class 2 HITL)
+// ============================================================================
+
+export async function handleHealthSuppliesLookup(
+  client: PoolClient,
+  params: { tenantId: string; branchId: string; args: HealthSuppliesLookupArgs },
+): Promise<Record<string, unknown>> {
+  const rows = await lookupWardSupplies(client, {
+    tenantId: params.tenantId,
+    unitId: params.branchId,
+    ...(params.args.supply_code !== undefined ? { supplyCode: params.args.supply_code } : {}),
+    ...(params.args.category !== undefined ? { category: params.args.category } : {}),
+    ...(params.args.controlled_only !== undefined ? { controlledOnly: params.args.controlled_only } : {}),
+    limit: params.args.limit ?? 50,
+  });
+  return {
+    tenant_id: params.tenantId,
+    branch_id: params.branchId,
+    unit_id: params.branchId,
+    count: rows.length,
+    supplies: rows,
+  };
+}
+
+export async function handleHealthMetricsSummary(
+  client: PoolClient,
+  params: { tenantId: string; branchId: string; args: HealthMetricsSummaryArgs },
+): Promise<Record<string, unknown>> {
+  const rows = await queryHealthDeptMetrics(client, {
+    tenantId: params.tenantId,
+    unitId: params.branchId,
+    ...(params.args.from_date !== undefined ? { fromDate: params.args.from_date } : {}),
+    ...(params.args.to_date !== undefined ? { toDate: params.args.to_date } : {}),
+    limit: params.args.limit ?? 30,
+  });
+
+  let totalEncounters = 0;
+  let totalFormularySpend = 0;
+  let totalBillingVariance = 0;
+  let totalComplianceIncidents = 0;
+  for (const row of rows) {
+    totalEncounters += row.patient_encounters;
+    totalFormularySpend += row.formulary_spend;
+    totalBillingVariance += row.billing_variance;
+    totalComplianceIncidents += row.compliance_incidents;
+  }
+
+  return {
+    tenant_id: params.tenantId,
+    branch_id: params.branchId,
+    unit_id: params.branchId,
+    days_count: rows.length,
+    total_patient_encounters: totalEncounters,
+    total_formulary_spend: Number(totalFormularySpend.toFixed(2)),
+    total_billing_variance: Number(totalBillingVariance.toFixed(2)),
+    total_compliance_incidents: totalComplianceIncidents,
+    daily_metrics: rows,
+  };
+}
+
+export async function handleHealthSupplyAdjustLive(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly actorTier: 2 | 3;
+    readonly idempotencyKey: string;
+    readonly requestHash: string;
+    readonly args: HealthSupplyAdjustUploadArgs;
+  },
+): Promise<{
+  readonly preImage: Record<string, unknown>;
+  readonly postImage: Record<string, unknown>;
+  readonly result: Record<string, unknown>;
+}> {
+  const current = await getWardSupplyForUpdate(client, {
+    tenantId: params.tenantId,
+    unitId: params.branchId,
+    supplyCode: params.args.supply_code,
+  });
+  if (!current) {
+    throw new RiskGateError({
+      statusCode: 404,
+      errorCode: "SUPPLY_NOT_FOUND",
+      message: `Supply '${params.args.supply_code}' not found in unit '${params.branchId}'.`,
+      auditEventType: "TOOL_EXECUTION",
+      auditVerdict: "ERROR",
+      toolName: "health.supplies.adjust_stock",
+      riskClass: 1,
+    });
+  }
+
+  const nextQuantity = current.quantity + params.args.delta;
+  if (nextQuantity < 0) {
+    throw new RiskGateError({
+      statusCode: 422,
+      errorCode: "NEGATIVE_STOCK_FORBIDDEN",
+      message: `Adjustment delta ${params.args.delta} would result in negative quantity (${nextQuantity}) for '${params.args.supply_code}'.`,
+      auditEventType: "TOOL_EXECUTION",
+      auditVerdict: "DENY",
+      toolName: "health.supplies.adjust_stock",
+      riskClass: 1,
+    });
+  }
+
+  const preImage: Record<string, unknown> = {
+    id: current.id,
+    tenant_id: current.tenant_id,
+    unit_id: current.unit_id,
+    supply_code: current.supply_code,
+    quantity: current.quantity,
+    controlled_substance: current.controlled_substance,
+  };
+
+  const updated = await updateWardSupplyQuantity(client, {
+    tenantId: params.tenantId,
+    unitId: params.branchId,
+    supplyCode: params.args.supply_code,
+    nextQuantity,
+  });
+
+  const postImage: Record<string, unknown> = {
+    id: updated.id,
+    tenant_id: updated.tenant_id,
+    unit_id: updated.unit_id,
+    supply_code: updated.supply_code,
+    quantity: updated.quantity,
+    controlled_substance: updated.controlled_substance,
+    delta: params.args.delta,
+    reason: params.args.reason,
+  };
+
+  await insertIdempotencyEntry(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    idempotencyKey: params.idempotencyKey,
+    toolName: "health.supplies.adjust_stock",
+    requestHash: params.requestHash,
+    status: "APPLIED",
+    preImage,
+    postImage,
+    requiredTier: params.actorTier,
+  });
+
+  return {
+    preImage,
+    postImage,
+    result: {
+      simulated: false,
+      replayed: false,
+      idempotency_key: params.idempotencyKey,
+      pre_image: preImage,
+      post_image: postImage,
+    },
+  };
+}
+
+export async function handleHealthSupplyRollbackLive(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly branchId: string;
+    readonly actorTier: 2 | 3;
+    readonly idempotencyKey: string;
+    readonly requestHash: string;
+    readonly args: HealthSupplyAdjustRollbackArgs;
+  },
+): Promise<{
+  readonly preImage: Record<string, unknown>;
+  readonly postImage: Record<string, unknown>;
+  readonly result: Record<string, unknown>;
+}> {
+  const targetLedger = await getIdempotencyEntryForUpdate(client, {
+    tenantId: params.tenantId,
+    toolName: "health.supplies.adjust_stock",
+    idempotencyKey: params.args.target_idempotency_key,
+  });
+  if (!targetLedger) {
+    throw new RiskGateError({
+      statusCode: 404,
+      errorCode: "ROLLBACK_TARGET_NOT_FOUND",
+      message: `No health.supplies.adjust_stock entry found for idempotency_key '${params.args.target_idempotency_key}'.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "ERROR",
+      toolName: "health.supplies.adjust_stock",
+      riskClass: 1,
+    });
+  }
+
+  if (targetLedger.branch_id !== params.branchId) {
+    throw new RiskGateError({
+      statusCode: 403,
+      errorCode: "DENY_CROSS_BRANCH",
+      message: `Target supply adjustment belongs to unit '${targetLedger.branch_id}', not '${params.branchId}'.`,
+      auditEventType: "SECURITY_VIOLATION",
+      auditVerdict: "DENY",
+      toolName: "health.supplies.adjust_stock",
+      riskClass: 1,
+    });
+  }
+
+  if (targetLedger.status !== "APPLIED") {
+    throw new RiskGateError({
+      statusCode: 409,
+      errorCode: "ALREADY_ROLLED_BACK",
+      message: `Target supply adjustment '${params.args.target_idempotency_key}' has status '${targetLedger.status}'.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "DENY",
+      toolName: "health.supplies.adjust_stock",
+      riskClass: 1,
+    });
+  }
+
+  const preCode = String(targetLedger.pre_image?.supply_code ?? "");
+  const preQty = Number(targetLedger.pre_image?.quantity);
+  const postQty = Number(targetLedger.post_image?.quantity);
+  if (!preCode || !Number.isInteger(preQty) || !Number.isInteger(postQty)) {
+    throw new RiskGateError({
+      statusCode: 409,
+      errorCode: "CORRUPT_LEDGER_IMAGE",
+      message: "Target idempotency_ledger row lacks valid supply pre_image/post_image.",
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "ERROR",
+      toolName: "health.supplies.adjust_stock",
+      riskClass: 1,
+    });
+  }
+
+  const current = await getWardSupplyForUpdate(client, {
+    tenantId: params.tenantId,
+    unitId: params.branchId,
+    supplyCode: preCode,
+  });
+  if (!current) {
+    throw new RiskGateError({
+      statusCode: 404,
+      errorCode: "SUPPLY_NOT_FOUND",
+      message: `Supply '${preCode}' not found in unit '${params.branchId}'.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "ERROR",
+      toolName: "health.supplies.adjust_stock",
+      riskClass: 1,
+    });
+  }
+
+  if (current.quantity !== postQty) {
+    throw new RiskGateError({
+      statusCode: 409,
+      errorCode: "ROLLBACK_STOCK_DRIFT",
+      message: `Live supply (${current.quantity}) drifted from recorded post_image (${postQty}) for '${preCode}'.`,
+      auditEventType: "CLASS1_ROLLBACK",
+      auditVerdict: "DENY",
+      toolName: "health.supplies.adjust_stock",
+      riskClass: 1,
+    });
+  }
+
+  const preImage: Record<string, unknown> = {
+    unit_id: current.unit_id,
+    supply_code: current.supply_code,
+    quantity: current.quantity,
+    target_idempotency_key: params.args.target_idempotency_key,
+  };
+
+  const restored = await updateWardSupplyQuantity(client, {
+    tenantId: params.tenantId,
+    unitId: params.branchId,
+    supplyCode: preCode,
+    nextQuantity: preQty,
+  });
+
+  await markIdempotencyRolledBack(client, targetLedger.id);
+
+  const postImage: Record<string, unknown> = {
+    unit_id: restored.unit_id,
+    supply_code: restored.supply_code,
+    quantity: restored.quantity,
+    restored_from_idempotency_key: params.args.target_idempotency_key,
+    reason: params.args.reason,
+  };
+
+  await insertIdempotencyEntry(client, {
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    idempotencyKey: params.idempotencyKey,
+    toolName: "health.supplies.adjust_stock",
+    requestHash: params.requestHash,
+    status: "APPLIED",
+    preImage,
+    postImage,
+    requiredTier: params.actorTier,
+  });
+
+  return {
+    preImage,
+    postImage,
+    result: {
+      simulated: false,
+      replayed: false,
+      rolled_back: true,
+      target_idempotency_key: params.args.target_idempotency_key,
+      idempotency_key: params.idempotencyKey,
+      pre_image: preImage,
+      post_image: postImage,
+    },
+  };
+}
+
+export async function handleHealthFormularyTransferLive(
+  client: PoolClient,
+  params: {
+    readonly tenantId: string;
+    readonly args: HealthFormularyTransferArgs;
+  },
+): Promise<{
+  readonly preImage: Record<string, unknown>;
+  readonly postImage: Record<string, unknown>;
+}> {
+  const orderedUnits = [params.args.from_unit_id, params.args.to_unit_id].sort();
+  let sourceBefore = null;
+  let destBefore = null;
+
+  for (const unit of orderedUnits) {
+    const row = await getWardSupplyForUpdate(client, {
+      tenantId: params.tenantId,
+      unitId: unit,
+      supplyCode: params.args.supply_code,
+    });
+    if (unit === params.args.from_unit_id) {
+      sourceBefore = row;
+    } else {
+      destBefore = row;
+    }
+  }
+
+  if (!sourceBefore) {
+    throw new RiskGateError({
+      statusCode: 404,
+      errorCode: "SUPPLY_NOT_FOUND",
+      message: `Source supply '${params.args.supply_code}' not found in unit '${params.args.from_unit_id}'.`,
+      auditEventType: "TOOL_EXECUTION",
+      auditVerdict: "ERROR",
+      toolName: "health.formulary.transfer",
+      riskClass: 2,
+    });
+  }
+
+  if (sourceBefore.quantity < params.args.quantity) {
+    throw new RiskGateError({
+      statusCode: 422,
+      errorCode: "INSUFFICIENT_STOCK",
+      message: `Insufficient formulary stock in '${params.args.from_unit_id}' for '${params.args.supply_code}': have ${sourceBefore.quantity}, requested ${params.args.quantity}.`,
+      auditEventType: "TOOL_EXECUTION",
+      auditVerdict: "DENY",
+      toolName: "health.formulary.transfer",
+      riskClass: 2,
+    });
+  }
+
+  const preImage: Record<string, unknown> = {
+    supply_code: params.args.supply_code,
+    controlled_substance: sourceBefore.controlled_substance,
+    from_unit: {
+      unit_id: sourceBefore.unit_id,
+      quantity: sourceBefore.quantity,
+    },
+    to_unit: {
+      unit_id: params.args.to_unit_id,
+      quantity: destBefore ? destBefore.quantity : 0,
+    },
+  };
+
+  const sourceAfter = await updateWardSupplyQuantity(client, {
+    tenantId: params.tenantId,
+    unitId: params.args.from_unit_id,
+    supplyCode: params.args.supply_code,
+    nextQuantity: sourceBefore.quantity - params.args.quantity,
+  });
+
+  const destAfter = await upsertTransferredWardSupply(client, {
+    tenantId: params.tenantId,
+    targetUnitId: params.args.to_unit_id,
+    sourceTemplate: sourceBefore,
+    addedQuantity: params.args.quantity,
+  });
+
+  const postImage: Record<string, unknown> = {
+    supply_code: params.args.supply_code,
+    controlled_substance: sourceBefore.controlled_substance,
+    from_unit: {
+      unit_id: sourceAfter.unit_id,
+      quantity: sourceAfter.quantity,
+    },
+    to_unit: {
+      unit_id: destAfter.unit_id,
+      quantity: destAfter.quantity,
+    },
+    reason: params.args.reason,
+  };
+
+  return { preImage, postImage };
 }

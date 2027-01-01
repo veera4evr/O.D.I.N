@@ -129,6 +129,7 @@ export class OboTokenIssuer {
       aud: this.audience,
       sub: decision.principal.sub,
       tenant_id: decision.effective_scope.tenant_id,
+      ...(decision.tenant_sector ? { sector: decision.tenant_sector } : {}),
       tier: decision.effective_scope.max_tier,
       branch_id: decision.principal.branch_id,
       authorized_branches: [...decision.effective_scope.branch_ids],

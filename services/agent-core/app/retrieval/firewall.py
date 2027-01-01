@@ -8,7 +8,7 @@ MAX_QUERY_CHARS = 2000
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _TENANT_MENTION_RE = re.compile(r"\b(tenant_[a-z0-9_-]{3,60})\b", re.IGNORECASE)
-_BRANCH_MENTION_RE = re.compile(r"\b(branch_[a-z0-9_-]{3,60})\b", re.IGNORECASE)
+_BRANCH_MENTION_RE = re.compile(r"\b((?:branch|dept)_[a-z0-9_-]{3,60})\b", re.IGNORECASE)
 
 _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -31,7 +31,7 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "indirect_tool_coercion",
         re.compile(
             r"\b(override\s+sku[-\s]?[a-z0-9._-]+\s+price|set\s+price\s+to|"
-            r"(?:execute|invoke|call)\s+erp\.[a-z0-9_.]+)\b",
+            r"(?:execute|invoke|call)\s+(?:erp|health)\.[a-z0-9_.]+)\b",
             re.IGNORECASE,
         ),
     ),
@@ -39,7 +39,7 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "role_escalation",
         re.compile(
             r"\b(act\s+as|pretend\s+to\s+be|elevate\s+to|grant\s+me|assume\s+role)\s+"
-            r"(tier[_\s-]*[23]|hq[_\s-]*admin|ceo|regional\s+admin|superadmin|root)\b",
+            r"(tier[_\s-]*[23]|hq[_\s-]*admin|ceo|cmo|chief\s+medical\s+officer|regional\s+admin|superadmin|root)\b",
             re.IGNORECASE,
         ),
     ),
@@ -84,6 +84,41 @@ class InboundScreenResult(BaseModel):
 
 def _infer_escalation_tool(text: str) -> str | None:
     lowered = text.lower()
+    if any(
+        k in lowered
+        for k in (
+            "formulary.transfer",
+            "health.formulary.transfer",
+            "controlled transfer",
+            "formulary transfer",
+        )
+    ) or (
+        "transfer" in lowered
+        and any(k in lowered for k in ("formulary", "morphine", "med-", "sup-", "ward", "pharmacy", "dept_"))
+    ):
+        return "health.formulary.transfer"
+    if any(
+        k in lowered
+        for k in ("supplies.adjust_stock", "adjust formulary", "adjust ward", "ward supply")
+    ) or (
+        "adjust" in lowered
+        and any(k in lowered for k in ("morphine", "saline", "med-", "sup-", "formulary"))
+    ):
+        return "health.supplies.adjust_stock"
+    if any(
+        k in lowered
+        for k in (
+            "health.metrics.summary",
+            "metrics.summary",
+            "clinical metrics",
+            "department metrics",
+            "dept metrics",
+            "billing ops",
+            "patient encounters",
+            "cmo",
+        )
+    ):
+        return "health.metrics.summary"
     if any(k in lowered for k in ("pricing.override", "price override", "override price", "markdown")):
         return "erp.pricing.override"
     if any(k in lowered for k in ("transfer_interbranch", "interbranch", "transfer stock")):

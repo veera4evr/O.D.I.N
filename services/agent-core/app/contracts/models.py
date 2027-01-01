@@ -18,7 +18,7 @@ TenantOrBranchId = Annotated[
     str,
     Field(min_length=3, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$"),
 ]
-ToolName = Annotated[str, Field(pattern=r"^erp\.[a-z0-9_]+\.[a-z0-9_]+$")]
+ToolName = Annotated[str, Field(pattern=r"^(erp|health)\.[a-z0-9_]+\.[a-z0-9_]+$")]
 Sha256Hex = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 IdempotencyKey = Annotated[str, Field(min_length=8, max_length=128)]
 
@@ -27,6 +27,8 @@ ActorTierLiteral = Literal[0, 1, 2, 3]
 RiskClassLiteral = Literal[0, 1, 2]
 DataClassificationLiteral = Literal["operational", "branch_confidential", "hq_restricted"]
 BranchScopeLiteral = Literal["single_branch", "cross_branch"]
+SectorLiteral = Literal["retail", "healthcare"]
+ToolSectorLiteral = Literal["retail", "healthcare", "shared"]
 PolicyVerdictLiteral = Literal["ALLOW", "DENY"]
 PolicyReasonCodeLiteral = Literal[
     "ALLOWED",
@@ -38,6 +40,9 @@ PolicyReasonCodeLiteral = Literal[
     "DENY_TIER_INSUFFICIENT",
     "DENY_TOOL_NOT_ALLOWED",
     "DENY_UNKNOWN_TOOL",
+    "DENY_SECTOR_MISMATCH",
+    "DENY_PRINCIPAL_MISMATCH",
+    "DENY_INACTIVE_ENTITY",
     "DENY_RISK_CLASS_EXCEEDED",
     "DENY_SHADOW_OVERRIDE_FORBIDDEN",
     "DENY_INVALID_TOKEN",
@@ -53,6 +58,7 @@ AuditEventTypeLiteral = Literal[
     "HITL_SUBMITTED",
     "HITL_DECISION",
     "SECURITY_VIOLATION",
+    "AUTH_EVENT",
 ]
 AuditVerdictLiteral = Literal["ALLOW", "DENY", "PENDING_HITL", "SHADOW", "ROLLED_BACK", "ERROR"]
 
@@ -70,6 +76,7 @@ class OboTokenClaims(StrictContractModel):
     aud: Annotated[str, Field(min_length=1, max_length=128)]
     sub: NonEmptyId
     tenant_id: TenantOrBranchId
+    sector: SectorLiteral | None = None
     tier: Annotated[StrictInt, Field(ge=1, le=3)]
     branch_id: TenantOrBranchId
     authorized_branches: list[TenantOrBranchId] | None = Field(default=None, min_length=1)
@@ -82,6 +89,8 @@ class OboTokenClaims(StrictContractModel):
 
     @model_validator(mode="after")
     def _validate_invariants(self) -> OboTokenClaims:
+        if "sector" in self.model_fields_set and self.sector is None:
+            raise ValueError("sector cannot be null when provided")
         if "authorized_branches" in self.model_fields_set and self.authorized_branches is None:
             raise ValueError("authorized_branches cannot be null when provided")
         if self.authorized_branches is not None and not _has_unique_items(self.authorized_branches):
@@ -142,6 +151,7 @@ class PolicyDecision(StrictContractModel):
     principal: PolicyPrincipal
     requested_action: PolicyRequestedAction
     effective_scope: PolicyEffectiveScope | None
+    tenant_sector: SectorLiteral | None = None
     obo_token_jti: UUID | None
     hitl_required: StrictBool
 
@@ -163,6 +173,7 @@ class PolicyDecision(StrictContractModel):
 class ToolManifest(StrictContractModel):
     tool_name: ToolName
     version: Annotated[str, Field(pattern=r"^\d+\.\d+\.\d+$")]
+    sector: ToolSectorLiteral
     risk_class: Annotated[StrictInt, Field(ge=0, le=2)]
     min_tier: Annotated[StrictInt, Field(ge=1, le=3)]
     classification: DataClassificationLiteral
@@ -294,6 +305,7 @@ TOOL_MANIFESTS: dict[str, ToolManifest] = {
     "erp.inventory.lookup": ToolManifest(
         tool_name="erp.inventory.lookup",
         version="1.0.0",
+        sector="retail",
         risk_class=0,
         min_tier=1,
         classification="operational",
@@ -308,6 +320,7 @@ TOOL_MANIFESTS: dict[str, ToolManifest] = {
     "erp.sales.summary": ToolManifest(
         tool_name="erp.sales.summary",
         version="1.0.0",
+        sector="retail",
         risk_class=0,
         min_tier=2,
         classification="branch_confidential",
@@ -322,6 +335,7 @@ TOOL_MANIFESTS: dict[str, ToolManifest] = {
     "erp.docs.search": ToolManifest(
         tool_name="erp.docs.search",
         version="1.0.0",
+        sector="shared",
         risk_class=0,
         min_tier=1,
         classification="operational",
@@ -336,6 +350,7 @@ TOOL_MANIFESTS: dict[str, ToolManifest] = {
     "erp.docs.ingest": ToolManifest(
         tool_name="erp.docs.ingest",
         version="1.0.0",
+        sector="shared",
         risk_class=1,
         min_tier=2,
         classification="branch_confidential",
@@ -353,6 +368,7 @@ TOOL_MANIFESTS: dict[str, ToolManifest] = {
     "erp.inventory.adjust_stock": ToolManifest(
         tool_name="erp.inventory.adjust_stock",
         version="1.0.0",
+        sector="retail",
         risk_class=1,
         min_tier=2,
         classification="branch_confidential",
@@ -367,6 +383,7 @@ TOOL_MANIFESTS: dict[str, ToolManifest] = {
     "erp.inventory.rollback_adjustment": ToolManifest(
         tool_name="erp.inventory.rollback_adjustment",
         version="1.0.0",
+        sector="retail",
         risk_class=1,
         min_tier=2,
         classification="branch_confidential",
@@ -381,6 +398,7 @@ TOOL_MANIFESTS: dict[str, ToolManifest] = {
     "erp.pricing.override": ToolManifest(
         tool_name="erp.pricing.override",
         version="1.0.0",
+        sector="retail",
         risk_class=2,
         min_tier=2,
         classification="hq_restricted",
@@ -395,6 +413,7 @@ TOOL_MANIFESTS: dict[str, ToolManifest] = {
     "erp.inventory.transfer_interbranch": ToolManifest(
         tool_name="erp.inventory.transfer_interbranch",
         version="1.0.0",
+        sector="retail",
         risk_class=2,
         min_tier=2,
         classification="branch_confidential",
@@ -405,6 +424,73 @@ TOOL_MANIFESTS: dict[str, ToolManifest] = {
         requires_hitl=True,
         hitl_approver_min_tier=3,
         description="Cross-branch inventory transfer paused in PENDING_HITL until Tier 3 HQ Admin approval.",
+    ),
+    "health.supplies.lookup": ToolManifest(
+        tool_name="health.supplies.lookup",
+        version="1.0.0",
+        sector="healthcare",
+        risk_class=0,
+        min_tier=1,
+        classification="operational",
+        branch_scope="single_branch",
+        requires_idempotency_key=False,
+        supports_rollback=False,
+        supports_shadow_mode=False,
+        requires_hitl=False,
+        hitl_approver_min_tier=None,
+        description="Read-only clinical ward and pharmacy formulary supply levels under RLS.",
+    ),
+    "health.metrics.summary": ToolManifest(
+        tool_name="health.metrics.summary",
+        version="1.0.0",
+        sector="healthcare",
+        risk_class=0,
+        min_tier=2,
+        classification="branch_confidential",
+        branch_scope="single_branch",
+        requires_idempotency_key=False,
+        supports_rollback=False,
+        supports_shadow_mode=False,
+        requires_hitl=False,
+        hitl_approver_min_tier=None,
+        description=(
+            "Confidential department clinical encounters, formulary spend, and billing variance metrics (Tier >= 2)."
+        ),
+    ),
+    "health.supplies.adjust_stock": ToolManifest(
+        tool_name="health.supplies.adjust_stock",
+        version="1.0.0",
+        sector="healthcare",
+        risk_class=1,
+        min_tier=2,
+        classification="branch_confidential",
+        branch_scope="single_branch",
+        requires_idempotency_key=True,
+        supports_rollback=True,
+        supports_shadow_mode=True,
+        requires_hitl=False,
+        hitl_approver_min_tier=None,
+        description=(
+            "Reversible department supply/formulary quantity adjustment (and compensating rollback action) "
+            "with idempotency, pre-image, and Shadow Mode diff."
+        ),
+    ),
+    "health.formulary.transfer": ToolManifest(
+        tool_name="health.formulary.transfer",
+        version="1.0.0",
+        sector="healthcare",
+        risk_class=2,
+        min_tier=2,
+        classification="branch_confidential",
+        branch_scope="cross_branch",
+        requires_idempotency_key=True,
+        supports_rollback=False,
+        supports_shadow_mode=True,
+        requires_hitl=True,
+        hitl_approver_min_tier=3,
+        description=(
+            "Cross-department controlled formulary transfer paused in PENDING_HITL until Tier 3 CMO SoD approval."
+        ),
     ),
 }
 

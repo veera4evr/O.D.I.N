@@ -194,6 +194,33 @@
           "obo_token_jti": null,
           "hitl_required": false
         }
+      },
+      {
+        "name": "deny_sector_mismatch_healthcare_call",
+        "payload": {
+          "decision_id": "57575757-5757-4575-8575-575757575757",
+          "timestamp": "2027-01-01T08:00:00.000Z",
+          "verdict": "DENY",
+          "reason_code": "DENY_SECTOR_MISMATCH",
+          "reason": "Retail principal cannot invoke healthcare adapter tool health.supplies.lookup.",
+          "principal": {
+            "sub": "manager_north_01",
+            "tenant_id": "tenant_retail_01",
+            "tier": 2,
+            "branch_id": "branch_north"
+          },
+          "requested_action": {
+            "tool_name": "health.supplies.lookup",
+            "risk_class": 0,
+            "target_tenant_id": "tenant_retail_01",
+            "target_branch_id": "branch_north",
+            "shadow_mode": false
+          },
+          "effective_scope": null,
+          "tenant_sector": "retail",
+          "obo_token_jti": null,
+          "hitl_required": false
+        }
       }
     ],
     "invalid": [
@@ -264,6 +291,7 @@
         "payload": {
           "tool_name": "erp.pricing.override",
           "version": "1.0.0",
+          "sector": "retail",
           "risk_class": 2,
           "min_tier": 2,
           "classification": "hq_restricted",
@@ -281,6 +309,7 @@
         "payload": {
           "tool_name": "erp.docs.ingest",
           "version": "1.0.0",
+          "sector": "shared",
           "risk_class": 1,
           "min_tier": 2,
           "classification": "branch_confidential",
@@ -292,6 +321,24 @@
           "hitl_approver_min_tier": null,
           "description": "Reversible branch-scoped document chunk and 384-d embedding ingestion."
         }
+      },
+      {
+        "name": "class_2_health_formulary_transfer",
+        "payload": {
+          "tool_name": "health.formulary.transfer",
+          "version": "1.0.0",
+          "sector": "healthcare",
+          "risk_class": 2,
+          "min_tier": 2,
+          "classification": "branch_confidential",
+          "branch_scope": "cross_branch",
+          "requires_idempotency_key": true,
+          "supports_rollback": false,
+          "supports_shadow_mode": true,
+          "requires_hitl": true,
+          "hitl_approver_min_tier": 3,
+          "description": "Cross-department controlled formulary transfer paused in PENDING_HITL."
+        }
       }
     ],
     "invalid": [
@@ -300,6 +347,7 @@
         "payload": {
           "tool_name": "erp.pricing.override",
           "version": "1.0.0",
+          "sector": "retail",
           "risk_class": 2,
           "min_tier": 2,
           "classification": "hq_restricted",
@@ -351,9 +399,45 @@
           "hitl_approval_id": null,
           "requested_at": "2026-12-31T14:05:00.000Z"
         }
+      },
+      {
+        "name": "health_supplies_adjust_stock_class_1",
+        "payload": {
+          "invocation_id": "68686868-6868-4686-8686-686868686869",
+          "tool_name": "health.supplies.adjust_stock",
+          "risk_class": 1,
+          "tenant_id": "tenant_health_01",
+          "branch_id": "dept_pharmacy",
+          "actor_sub": "pharmacist_lead_02",
+          "actor_tier": 2,
+          "obo_token_jti": "44444444-4444-4444-8444-444444444445",
+          "shadow_mode": false,
+          "idempotency_key": "idem-health-morph-001",
+          "arguments": { "supply_code": "MED-MORPH-10MG", "delta": -2, "reason": "Dispensed to ICU" },
+          "hitl_approval_id": null,
+          "requested_at": "2027-01-01T08:05:00.000Z"
+        }
       }
     ],
     "invalid": [
+      {
+        "name": "unknown_tool_namespace_prefix",
+        "payload": {
+          "invocation_id": "68686868-6868-4686-8686-686868686870",
+          "tool_name": "finance.ledger.wipe",
+          "risk_class": 0,
+          "tenant_id": "tenant_health_01",
+          "branch_id": "dept_ward_a",
+          "actor_sub": "nurse_ward_a_01",
+          "actor_tier": 1,
+          "obo_token_jti": "44444444-4444-4444-8444-444444444445",
+          "shadow_mode": false,
+          "idempotency_key": null,
+          "arguments": {},
+          "hitl_approval_id": null,
+          "requested_at": "2027-01-01T08:05:00.000Z"
+        }
+      },
       {
         "name": "class_1_missing_idempotency_key",
         "payload": {
@@ -538,6 +622,28 @@
           "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
           "record_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
           "created_at": "2026-12-27T14:15:00.000Z"
+        }
+      },
+      {
+        "name": "oidc_auth_event_healthcare",
+        "payload": {
+          "event_id": "89898989-8989-4898-8898-898989898989",
+          "seq_no": 2,
+          "tenant_id": "tenant_health_01",
+          "branch_id": "dept_ward_a",
+          "actor_sub": "nurse_ward_a_01",
+          "actor_tier": 1,
+          "event_type": "AUTH_EVENT",
+          "verdict": "ALLOW",
+          "tool_name": null,
+          "risk_class": null,
+          "policy_decision_id": null,
+          "obo_token_jti": null,
+          "hitl_approval_id": null,
+          "payload": { "auth_method": "oidc_local_ed25519" },
+          "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "record_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "created_at": "2027-01-01T08:10:00.000Z"
         }
       }
     ],

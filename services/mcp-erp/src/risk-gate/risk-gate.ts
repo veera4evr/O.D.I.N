@@ -6,19 +6,16 @@ import {
   type ToolInvocation,
 } from "@odin/contracts";
 import type { PoolClient } from "pg";
-import { authorizeOboScope, OboAuthError, resolveSafeAuditBranch } from "../auth/obo-verifier.js";
 import {
-  simulateAdjustStockShadow,
-  simulateDocsIngestShadow,
-  simulateDocsRollbackShadow,
-  simulatePricingOverrideShadow,
-  simulateRollbackAdjustmentShadow,
-  simulateTransferInterbranchShadow,
-} from "../shadow/shadow-engine.js";
+  DEFAULT_ERP_ADAPTER_REGISTRY,
+  type ErpAdapterRegistry,
+} from "../adapters/adapter-registry.js";
+import { authorizeOboScope, OboAuthError, resolveSafeAuditBranch } from "../auth/obo-verifier.js";
 import {
   getHitlApprovalByIdForUpdate,
   getHitlApprovalByIdempotencyForUpdate,
   getIdempotencyEntryForUpdate,
+  getTenantSectorAndUnitCount,
   insertHitlApproval,
   insertIdempotencyEntry,
   markHitlApprovalExecuted,
@@ -26,27 +23,10 @@ import {
 } from "../store/erp-repository.js";
 import { AuditPersistenceError, type RlsPostgresStore, type RlsSessionContext } from "../store/rls-db.js";
 import {
-  handleAdjustStockLive,
-  handleDocsIngestLive,
-  handleDocsIngestRollbackLive,
-  handleDocsSearch,
-  handleInventoryLookup,
-  handlePricingOverrideLive,
-  handleRollbackAdjustmentLive,
-  handleSalesSummary,
-  handleTransferInterbranchLive,
-} from "../tools/handlers.js";
-import {
   validateToolArguments,
-  type AdjustStockArgs,
   type DocsIngestArgs,
-  type DocsIngestRollbackArgs,
-  type DocsIngestUploadArgs,
-  type DocsSearchArgs,
-  type InventoryLookupArgs,
-  type PricingOverrideArgs,
-  type RollbackAdjustmentArgs,
-  type SalesSummaryArgs,
+  type HealthFormularyTransferArgs,
+  type HealthSupplyAdjustArgs,
   type TransferInterbranchArgs,
 } from "../tools/schemas.js";
 import { sha256CanonicalHex } from "./canonical-hash.js";
@@ -65,6 +45,7 @@ export interface ToolExecutionReceipt {
 
 export interface ExecuteToolInvocationDeps {
   readonly store: RlsPostgresStore;
+  readonly adapterRegistry?: ErpAdapterRegistry;
   readonly now?: () => Date;
   readonly hitlTtlHours?: number;
 }
@@ -98,6 +79,9 @@ function extractTargetBranchFromArgs(
 ): string | null {
   if (toolName === "erp.inventory.transfer_interbranch") {
     return typeof args.to_branch === "string" ? args.to_branch : null;
+  }
+  if (toolName === "health.formulary.transfer") {
+    return typeof args.to_unit_id === "string" ? args.to_unit_id : null;
   }
   return null;
 }
@@ -214,11 +198,10 @@ export async function executeRiskGatedTool(
         toolName: rawRec.tool_name,
         tenantId: rawRec.tenant_id,
         branchId: rawRec.branch_id,
-        targetBranchId:
-          rawRec.tool_name === "erp.inventory.transfer_interbranch" &&
-          typeof preArgs.to_branch === "string"
-            ? preArgs.to_branch
-            : null,
+        targetBranchId: extractTargetBranchFromArgs(
+          rawRec.tool_name as KnownToolName,
+          preArgs,
+        ),
         ...(typeof rawRec.actor_sub === "string" ? { actorSub: rawRec.actor_sub } : {}),
         ...(rawRec.actor_tier === 1 || rawRec.actor_tier === 2 || rawRec.actor_tier === 3
           ? { actorTier: rawRec.actor_tier }
@@ -371,6 +354,23 @@ export async function executeRiskGatedTool(
     }
   }
 
+  if (toolName === "health.formulary.transfer") {
+    const transferArgs = argsCheck.value as HealthFormularyTransferArgs;
+    if (transferArgs.from_unit_id !== invocation.branch_id) {
+      const mismatchErr = new RiskGateError({
+        statusCode: 403,
+        errorCode: "DENY_CROSS_BRANCH",
+        message: `Formulary transfer from_unit_id '${transferArgs.from_unit_id}' must match invocation branch_id '${invocation.branch_id}'.`,
+        auditEventType: "SECURITY_VIOLATION",
+        auditVerdict: "DENY",
+        toolName,
+        riskClass: 2,
+      });
+      mismatchErr.auditEventId = await recordFailureAudit(deps.store, claims, mismatchErr, invocation);
+      throw mismatchErr;
+    }
+  }
+
   const rlsCtx: RlsSessionContext = {
     tenantId: claims.tenant_id,
     tier: claims.tier,
@@ -381,34 +381,53 @@ export async function executeRiskGatedTool(
   // Token shadow_mode=true always forces Shadow simulation; request shadow_mode=true enables dry-run preview.
   const effectiveShadowMode = claims.shadow_mode || invocation.shadow_mode;
   const auditBranchId = claims.tier === 3 ? invocation.branch_id : claims.branch_id;
+  const adapterRegistry = deps.adapterRegistry ?? DEFAULT_ERP_ADAPTER_REGISTRY;
 
   try {
     return await deps.store.withRlsTransaction(rlsCtx, async (client) => {
+      // Authoritative PostgreSQL sector dispatch (fail-closed; never trust headers or _meta).
+      const orgInfo = await getTenantSectorAndUnitCount(client, claims.tenant_id);
+      if (!orgInfo || !orgInfo.is_active) {
+        throw new RiskGateError({
+          statusCode: 403,
+          errorCode: "DENY_INACTIVE_ENTITY",
+          message: `Tenant '${claims.tenant_id}' is inactive or missing from org_tenants.`,
+          auditEventType: "SECURITY_VIOLATION",
+          auditVerdict: "DENY",
+          toolName,
+          riskClass: authorizedScope.manifest.risk_class,
+          hitlApprovalId: invocation.hitl_approval_id,
+        });
+      }
+      if (claims.sector && claims.sector !== orgInfo.sector) {
+        throw new RiskGateError({
+          statusCode: 403,
+          errorCode: "DENY_SECTOR_MISMATCH",
+          message: `OBO token sector '${claims.sector}' disagrees with authoritative PostgreSQL sector '${orgInfo.sector}'.`,
+          auditEventType: "SECURITY_VIOLATION",
+          auditVerdict: "DENY",
+          toolName,
+          riskClass: authorizedScope.manifest.risk_class,
+          hitlApprovalId: invocation.hitl_approval_id,
+        });
+      }
+      const adapter = adapterRegistry.resolveForTool({
+        dbSector: orgInfo.sector,
+        toolName,
+        riskClass: authorizedScope.manifest.risk_class,
+        hitlApprovalId: invocation.hitl_approval_id,
+      });
+
       // -----------------------------------------------------------------------
       // CLASS 0: Read-Only Tools
       // -----------------------------------------------------------------------
       if (authorizedScope.manifest.risk_class === 0) {
-        let data: Record<string, unknown>;
-        if (toolName === "erp.inventory.lookup") {
-          data = await handleInventoryLookup(client, {
-            tenantId: claims.tenant_id,
-            branchId: invocation.branch_id,
-            args: argsCheck.value as InventoryLookupArgs,
-          });
-        } else if (toolName === "erp.sales.summary") {
-          data = await handleSalesSummary(client, {
-            tenantId: claims.tenant_id,
-            branchId: invocation.branch_id,
-            args: argsCheck.value as SalesSummaryArgs,
-          });
-        } else {
-          data = await handleDocsSearch(client, {
-            tenantId: claims.tenant_id,
-            actorTier: claims.tier,
-            branchId: invocation.branch_id,
-            args: argsCheck.value as DocsSearchArgs,
-          });
-        }
+        const data = await adapter.executeClass0(client, toolName, {
+          tenantId: claims.tenant_id,
+          branchId: invocation.branch_id,
+          actorTier: claims.tier,
+          args: argsCheck.value as Record<string, unknown>,
+        });
 
         const auditReceipt = await deps.store.insertAuditInTx(client, {
           tenantId: claims.tenant_id,
@@ -425,6 +444,7 @@ export async function executeRiskGatedTool(
           payload: {
             invocation_id: invocation.invocation_id,
             target_branch_id: invocation.branch_id,
+            sector: orgInfo.sector,
             arguments: argsCheck.value,
           },
         });
@@ -466,37 +486,22 @@ export async function executeRiskGatedTool(
           arguments: argsCheck.value,
         });
 
+        const class1Ctx = {
+          tenantId: claims.tenant_id,
+          branchId: invocation.branch_id,
+          actorTier: claims.tier as 2 | 3,
+          idempotencyKey,
+          requestHash,
+          args: argsCheck.value as Record<string, unknown>,
+        };
+
         if (effectiveShadowMode) {
-          let shadowDiff;
-          if (toolName === "erp.inventory.adjust_stock") {
-            shadowDiff = await simulateAdjustStockShadow(deps.store, client, {
-              tenantId: claims.tenant_id,
-              branchId: invocation.branch_id,
-              args: argsCheck.value as AdjustStockArgs,
-            });
-          } else if (toolName === "erp.docs.ingest") {
-            const ingestArgs = argsCheck.value as DocsIngestArgs;
-            shadowDiff =
-              ingestArgs.action === "rollback"
-                ? await simulateDocsRollbackShadow(deps.store, client, {
-                    tenantId: claims.tenant_id,
-                    branchId: invocation.branch_id,
-                    actorTier: claims.tier as 2 | 3,
-                    args: ingestArgs as DocsIngestRollbackArgs,
-                  })
-                : await simulateDocsIngestShadow(deps.store, client, {
-                    tenantId: claims.tenant_id,
-                    branchId: invocation.branch_id,
-                    actorTier: claims.tier as 2 | 3,
-                    args: ingestArgs as DocsIngestUploadArgs,
-                  });
-          } else {
-            shadowDiff = await simulateRollbackAdjustmentShadow(deps.store, client, {
-              tenantId: claims.tenant_id,
-              branchId: invocation.branch_id,
-              args: argsCheck.value as RollbackAdjustmentArgs,
-            });
-          }
+          const shadowDiff = await adapter.simulateClass1Shadow(
+            deps.store,
+            client,
+            toolName,
+            class1Ctx,
+          );
 
           const auditReceipt = await deps.store.insertAuditInTx(client, {
             tenantId: claims.tenant_id,
@@ -514,6 +519,7 @@ export async function executeRiskGatedTool(
               invocation_id: invocation.invocation_id,
               idempotency_key: idempotencyKey,
               request_hash: requestHash,
+              sector: orgInfo.sector,
               shadow_diff: shadowDiff,
             },
           });
@@ -557,7 +563,9 @@ export async function executeRiskGatedTool(
           const isRollbackAction =
             toolName === "erp.inventory.rollback_adjustment" ||
             (toolName === "erp.docs.ingest" &&
-              (argsCheck.value as DocsIngestArgs).action === "rollback");
+              (argsCheck.value as DocsIngestArgs).action === "rollback") ||
+            (toolName === "health.supplies.adjust_stock" &&
+              (argsCheck.value as HealthSupplyAdjustArgs).action === "rollback");
           const replayAudit = await deps.store.insertAuditInTx(client, {
             tenantId: claims.tenant_id,
             branchId: auditBranchId,
@@ -598,146 +606,14 @@ export async function executeRiskGatedTool(
           };
         }
 
-        const actorTier2Or3 = claims.tier as 2 | 3;
-        if (toolName === "erp.docs.ingest") {
-          const ingestArgs = argsCheck.value as DocsIngestArgs;
-          if (ingestArgs.action === "rollback") {
-            const rbOutcome = await handleDocsIngestRollbackLive(client, {
-              tenantId: claims.tenant_id,
-              branchId: invocation.branch_id,
-              actorTier: actorTier2Or3,
-              idempotencyKey,
-              requestHash,
-              args: ingestArgs as DocsIngestRollbackArgs,
-            });
-            const rbAudit = await deps.store.insertAuditInTx(client, {
-              tenantId: claims.tenant_id,
-              branchId: auditBranchId,
-              actorSub: claims.sub,
-              actorTier: claims.tier,
-              eventType: "CLASS1_ROLLBACK",
-              verdict: "ROLLED_BACK",
-              toolName,
-              riskClass: 1,
-              policyDecisionId: null,
-              oboTokenJti: claims.jti,
-              hitlApprovalId: null,
-              payload: {
-                invocation_id: invocation.invocation_id,
-                idempotency_key: idempotencyKey,
-                request_hash: requestHash,
-                pre_image: rbOutcome.preImage,
-                post_image: rbOutcome.postImage,
-              },
-            });
-            return {
-              statusCode: 200,
-              status: "EXECUTED",
-              tool_name: toolName,
-              risk_class: 1,
-              simulated: false,
-              audit_event_id: rbAudit.eventId,
-              hitl_approval_id: null,
-              data: rbOutcome.result,
-            };
-          }
-
-          const ingestOutcome = await handleDocsIngestLive(client, {
-            tenantId: claims.tenant_id,
-            branchId: invocation.branch_id,
-            actorTier: actorTier2Or3,
-            idempotencyKey,
-            requestHash,
-            args: ingestArgs as DocsIngestUploadArgs,
-          });
-          const auditReceipt = await deps.store.insertAuditInTx(client, {
-            tenantId: claims.tenant_id,
-            branchId: auditBranchId,
-            actorSub: claims.sub,
-            actorTier: claims.tier,
-            eventType: "TOOL_EXECUTION",
-            verdict: "ALLOW",
-            toolName,
-            riskClass: 1,
-            policyDecisionId: null,
-            oboTokenJti: claims.jti,
-            hitlApprovalId: null,
-            payload: {
-              invocation_id: invocation.invocation_id,
-              idempotency_key: idempotencyKey,
-              request_hash: requestHash,
-              pre_image: ingestOutcome.preImage,
-              post_image: ingestOutcome.postImage,
-            },
-          });
-          return {
-            statusCode: 200,
-            status: "EXECUTED",
-            tool_name: toolName,
-            risk_class: 1,
-            simulated: false,
-            audit_event_id: auditReceipt.eventId,
-            hitl_approval_id: null,
-            data: ingestOutcome.result,
-          };
-        }
-
-        if (toolName === "erp.inventory.adjust_stock") {
-          const outcome = await handleAdjustStockLive(client, {
-            tenantId: claims.tenant_id,
-            branchId: invocation.branch_id,
-            actorTier: actorTier2Or3,
-            idempotencyKey,
-            requestHash,
-            args: argsCheck.value as AdjustStockArgs,
-          });
-          const auditReceipt = await deps.store.insertAuditInTx(client, {
-            tenantId: claims.tenant_id,
-            branchId: auditBranchId,
-            actorSub: claims.sub,
-            actorTier: claims.tier,
-            eventType: "TOOL_EXECUTION",
-            verdict: "ALLOW",
-            toolName,
-            riskClass: 1,
-            policyDecisionId: null,
-            oboTokenJti: claims.jti,
-            hitlApprovalId: null,
-            payload: {
-              invocation_id: invocation.invocation_id,
-              idempotency_key: idempotencyKey,
-              request_hash: requestHash,
-              pre_image: outcome.preImage,
-              post_image: outcome.postImage,
-            },
-          });
-          return {
-            statusCode: 200,
-            status: "EXECUTED",
-            tool_name: toolName,
-            risk_class: 1,
-            simulated: false,
-            audit_event_id: auditReceipt.eventId,
-            hitl_approval_id: null,
-            data: outcome.result,
-          };
-        }
-
-        const rollbackOutcome = await handleRollbackAdjustmentLive(client, {
-          tenantId: claims.tenant_id,
-          branchId: invocation.branch_id,
-          actorTier: actorTier2Or3,
-          idempotencyKey,
-          requestHash,
-          args: argsCheck.value as RollbackAdjustmentArgs,
-        });
-        const rollbackAudit = await deps.store.insertAuditInTx(client, {
+        const class1Live = await adapter.executeClass1Live(client, toolName, class1Ctx);
+        const class1Audit = await deps.store.insertAuditInTx(client, {
           tenantId: claims.tenant_id,
           branchId: auditBranchId,
           actorSub: claims.sub,
           actorTier: claims.tier,
-          eventType: "CLASS1_ROLLBACK",
-          verdict: "ROLLED_BACK",
+          eventType: class1Live.isRollback ? "CLASS1_ROLLBACK" : "TOOL_EXECUTION",
+          verdict: class1Live.isRollback ? "ROLLED_BACK" : "ALLOW",
           toolName,
           riskClass: 1,
           policyDecisionId: null,
@@ -747,8 +623,9 @@ export async function executeRiskGatedTool(
             invocation_id: invocation.invocation_id,
             idempotency_key: idempotencyKey,
             request_hash: requestHash,
-            pre_image: rollbackOutcome.preImage,
-            post_image: rollbackOutcome.postImage,
+            sector: orgInfo.sector,
+            pre_image: class1Live.preImage,
+            post_image: class1Live.postImage,
           },
         });
         return {
@@ -757,9 +634,9 @@ export async function executeRiskGatedTool(
           tool_name: toolName,
           risk_class: 1,
           simulated: false,
-          audit_event_id: rollbackAudit.eventId,
+          audit_event_id: class1Audit.eventId,
           hitl_approval_id: null,
-          data: rollbackOutcome.result,
+          data: class1Live.result,
         };
       }
 
@@ -835,18 +712,12 @@ export async function executeRiskGatedTool(
           };
         }
 
-        const shadowDiff =
-          toolName === "erp.pricing.override"
-            ? await simulatePricingOverrideShadow(deps.store, client, {
-                tenantId: claims.tenant_id,
-                branchId: invocation.branch_id,
-                args: argsCheck.value as PricingOverrideArgs,
-              })
-            : await simulateTransferInterbranchShadow(deps.store, client, {
-                tenantId: claims.tenant_id,
-                actorTier: claims.tier as 2 | 3,
-                args: argsCheck.value as TransferInterbranchArgs,
-              });
+        const shadowDiff = await adapter.simulateClass2Shadow(deps.store, client, toolName, {
+          tenantId: claims.tenant_id,
+          branchId: invocation.branch_id,
+          actorTier: claims.tier as 2 | 3,
+          args: argsCheck.value as Record<string, unknown>,
+        });
 
         const expiresAtIso = new Date(now().getTime() + hitlTtlMs).toISOString();
         const stagedRow = await insertHitlApproval(client, {
@@ -1059,18 +930,12 @@ export async function executeRiskGatedTool(
 
       // Shadow Mode hard guard: even with max_risk_class=2 HITL token, shadow_mode=true MUST NOT mutate ERP or EXECUTED state.
       if (effectiveShadowMode) {
-        const shadowDiff =
-          toolName === "erp.pricing.override"
-            ? await simulatePricingOverrideShadow(deps.store, client, {
-                tenantId: claims.tenant_id,
-                branchId: invocation.branch_id,
-                args: argsCheck.value as PricingOverrideArgs,
-              })
-            : await simulateTransferInterbranchShadow(deps.store, client, {
-                tenantId: claims.tenant_id,
-                actorTier: 3,
-                args: argsCheck.value as TransferInterbranchArgs,
-              });
+        const shadowDiff = await adapter.simulateClass2Shadow(deps.store, client, toolName, {
+          tenantId: claims.tenant_id,
+          branchId: invocation.branch_id,
+          actorTier: 3,
+          args: argsCheck.value as Record<string, unknown>,
+        });
 
         const shadowAudit = await deps.store.insertAuditInTx(client, {
           tenantId: claims.tenant_id,
@@ -1110,17 +975,12 @@ export async function executeRiskGatedTool(
       }
 
       // Live Class 2 execution: mutate ERP + transition hitl_approvals -> EXECUTED + audit atomically
-      const liveMutation =
-        toolName === "erp.pricing.override"
-          ? await handlePricingOverrideLive(client, {
-              tenantId: claims.tenant_id,
-              branchId: invocation.branch_id,
-              args: argsCheck.value as PricingOverrideArgs,
-            })
-          : await handleTransferInterbranchLive(client, {
-              tenantId: claims.tenant_id,
-              args: argsCheck.value as TransferInterbranchArgs,
-            });
+      const liveMutation = await adapter.executeClass2Live(client, toolName, {
+        tenantId: claims.tenant_id,
+        branchId: invocation.branch_id,
+        actorTier: 3,
+        args: argsCheck.value as Record<string, unknown>,
+      });
 
       const executedRow = await markHitlApprovalExecuted(client, {
         approvalId: approvalRow.approval_id,
