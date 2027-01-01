@@ -212,6 +212,7 @@ async def test_live_three_service_neon_e2e_dual_brain_hitl_and_audit() -> None:
                 "POLICY_ENGINE_URL": policy_url,
                 "MCP_ERP_URL": mcp_url,
                 "ODIN_LLM_PROVIDER": "deterministic",
+                "ODIN_EMBEDDING_PROVIDER": "deterministic",
                 "ODIN_HTTP_TIMEOUT_SECONDS": "20.0",
             },
         )

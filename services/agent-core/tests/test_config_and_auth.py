@@ -46,13 +46,36 @@ def _generate_ephemeral_pair() -> tuple[Ed25519PrivateKey, str, str]:
 
 
 def test_config_loads_public_key_only_and_defaults_deterministic(tmp_path: Path) -> None:
-    cfg = load_agent_core_config(process_env={})
+    # Real services/agent-core/.env must load valid public-key-only OBO material cleanly.
+    live_cfg = load_agent_core_config(process_env={})
+    assert "BEGIN PUBLIC KEY" in live_cfg.obo_public_key_pem
+    assert len(live_cfg.obo_key_id) == 64
+
+    # When no provider override exists in agent.env, root.env, or process_env, config defaults to deterministic.
+    neutral_root = tmp_path / "neutral_root.env"
+    neutral_root.write_text("POLICY_ENGINE_URL=http://127.0.0.1:4001\n", encoding="utf-8")
+    neutral_agent = tmp_path / "neutral_agent.env"
+    escaped_pub = live_cfg.obo_public_key_pem.replace("\n", "\\n")
+    neutral_agent.write_text(
+        f"ODIN_OBO_ISSUER={live_cfg.obo_issuer}\n"
+        f"ODIN_OBO_AUDIENCE={live_cfg.obo_audience}\n"
+        f"ODIN_OBO_KEY_ID={live_cfg.obo_key_id}\n"
+        f'ODIN_OBO_PUBLIC_KEY_PEM="{escaped_pub}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_agent_core_config(
+        agent_env_path=neutral_agent,
+        root_env_path=neutral_root,
+        process_env={},
+    )
     assert cfg.llm_provider == "deterministic"
     assert "BEGIN PUBLIC KEY" in cfg.obo_public_key_pem
     assert len(cfg.obo_key_id) == 64
 
     # When ODIN_LLM_PROVIDER=gemini, verify expected defaults and configurable overrides
     gemini_cfg = load_agent_core_config(
+        agent_env_path=neutral_agent,
+        root_env_path=neutral_root,
         process_env={},
         env_overrides={
             "ODIN_LLM_PROVIDER": "gemini",
@@ -68,6 +91,7 @@ def test_config_loads_public_key_only_and_defaults_deterministic(tmp_path: Path)
     root_no_key.write_text("POLICY_ENGINE_URL=http://127.0.0.1:4001\n", encoding="utf-8")
     with pytest.raises(AgentCoreConfigError, match="required for gemini"):
         load_agent_core_config(
+            agent_env_path=neutral_agent,
             root_env_path=root_no_key,
             process_env={},
             env_overrides={"ODIN_LLM_PROVIDER": "gemini"},
@@ -79,6 +103,8 @@ def test_config_loads_public_key_only_and_defaults_deterministic(tmp_path: Path)
     assert cfg.max_upload_bytes == 5_242_880
 
     gem_emb_cfg = load_agent_core_config(
+        agent_env_path=neutral_agent,
+        root_env_path=neutral_root,
         process_env={},
         env_overrides={
             "ODIN_EMBEDDING_PROVIDER": "gemini",
@@ -90,6 +116,8 @@ def test_config_loads_public_key_only_and_defaults_deterministic(tmp_path: Path)
 
     with pytest.raises(AgentCoreConfigError, match="unsupported ODIN_EMBEDDING_PROVIDER"):
         load_agent_core_config(
+            agent_env_path=neutral_agent,
+            root_env_path=neutral_root,
             process_env={},
             env_overrides={"ODIN_EMBEDDING_PROVIDER": "unknown-provider"},
         )

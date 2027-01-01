@@ -529,6 +529,7 @@ async function main() {
         POLICY_ENGINE_URL: `http://127.0.0.1:${POLICY_PORT}`,
         MCP_ERP_URL: `http://127.0.0.1:${MCP_PORT}`,
         ODIN_LLM_PROVIDER: "deterministic",
+        ODIN_EMBEDDING_PROVIDER: "deterministic",
         ODIN_HTTP_TIMEOUT_SECONDS: "20.0",
       },
     );
