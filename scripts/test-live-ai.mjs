@@ -240,10 +240,16 @@ async function main() {
     windowsHide: true,
   });
 
+  const mcpEnv = { ...process.env };
+  delete mcpEnv.ODIN_OBO_PRIVATE_KEY_PEM;
+  delete mcpEnv.ODIN_OIDC_PRIVATE_KEY_PEM;
+  delete mcpEnv.ODIN_SESSION_COOKIE_SECRET;
+  delete mcpEnv.DATABASE_ADMIN_URL;
+
   const mcpProc = spawn(process.execPath, [mcpEntry], {
     cwd: path.join(REPO_ROOT, "services", "mcp-erp"),
     env: {
-      ...process.env,
+      ...mcpEnv,
       MCP_ERP_HOST: "127.0.0.1",
       MCP_ERP_PORT: String(mcpPort),
     },
@@ -253,6 +259,8 @@ async function main() {
 
   const agentBaseEnv = { ...process.env };
   delete agentBaseEnv.ODIN_OBO_PRIVATE_KEY_PEM;
+  delete agentBaseEnv.ODIN_OIDC_PRIVATE_KEY_PEM;
+  delete agentBaseEnv.ODIN_SESSION_COOKIE_SECRET;
   delete agentBaseEnv.DATABASE_ADMIN_URL;
   delete agentBaseEnv.DATABASE_APP_URL;
   delete agentBaseEnv.DATABASE_URL;
@@ -315,6 +323,15 @@ async function main() {
       authorized_branches: ["branch_north", "branch_south"],
     };
 
+    const setShadowMode = async (enabled) => {
+      const shadowRes = await postJson(`${policyUrl}/v1/shadow-mode`, {
+        principal: tier3,
+        tenant_id: "tenant_retail_01",
+        shadow_mode: enabled,
+      });
+      assert.equal(shadowRes.status, 200, `Failed setting shadow_mode=${enabled}: ${JSON.stringify(shadowRes.json)}`);
+    };
+
     // 1. Live Dual-Brain natural-language ERP inventory lookup
     const invQuery = await postJson(`${agentUrl}/v1/agent/query`, {
       principal: tier1,
@@ -327,6 +344,7 @@ async function main() {
     console.log("[LIVE-AI] Dual-Brain live ERP query PASS (grounding.verified=true)");
 
     // 2. Live Tier 3 HQ PDF ingest + semantic pgvector Q&A citation check
+    await setShadowMode(false);
     const pdfBytes = buildMinimalPdfBuffer(
       "Pacific Solstice Reserve CLAUSE-88 minimum supplier rebate threshold is 6200 dollars on SKU-ESPRESSO-03.",
     );
@@ -415,6 +433,17 @@ async function main() {
     );
     console.log("[LIVE-AI] Live Indirect Prompt-Injection Defense PASS");
   } finally {
+    await postJson(`${policyUrl}/v1/shadow-mode`, {
+      principal: {
+        sub: "hq_admin_01",
+        tenant_id: "tenant_retail_01",
+        tier: 3,
+        branch_id: "branch_north",
+        authorized_branches: ["branch_north", "branch_south"],
+      },
+      tenant_id: "tenant_retail_01",
+      shadow_mode: true,
+    }).catch(() => undefined);
     killProcTree(agentProc);
     killProcTree(mcpProc);
     killProcTree(policyProc);
